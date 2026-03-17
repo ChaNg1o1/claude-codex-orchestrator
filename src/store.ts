@@ -1,0 +1,391 @@
+import { mkdirSync } from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+import type { BlackboardState, CreateTaskInput, FinalizeTaskInput, TaskRecord, TaskStatus } from './types.js'
+
+const TERMINAL_TASK_STATUSES = new Set<TaskStatus>(['succeeded', 'failed', 'cancelled'])
+
+const ALLOWED_TRANSITIONS: Record<Exclude<TaskStatus, 'succeeded' | 'failed' | 'cancelled'>, TaskStatus[]> = {
+  queued: ['launching'],
+  launching: ['running', 'failed'],
+  running: ['succeeded', 'failed', 'cancel_requested'],
+  cancel_requested: ['cancelled', 'failed'],
+}
+
+interface TaskRow {
+  task_id: string
+  title: string
+  instructions: string
+  task_type: TaskRecord['taskType']
+  workspace_mode: TaskRecord['workspaceMode']
+  status: TaskRecord['status']
+  workspace_path: string
+  blackboard_version: number
+  acpx_session_name: string
+  tmux_session: string | null
+  tmux_window: string | null
+  tmux_pane: string | null
+  result_summary: string | null
+  result_payload_path: string | null
+  error_code: string | null
+  error_message: string | null
+  created_at: string
+  updated_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+interface BlackboardRow {
+  version: number
+  latest_path: string | null
+  updated_at: string
+}
+
+export class TaskTransitionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TaskTransitionError'
+  }
+}
+
+export class TaskStore {
+  private readonly db: DatabaseSync
+
+  constructor(private readonly dbPath: string) {
+    mkdirSync(path.dirname(dbPath), { recursive: true })
+    this.db = new DatabaseSync(dbPath)
+    this.configure()
+    this.initialize()
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  createTask(input: CreateTaskInput): TaskRecord {
+    const now = nowIso()
+
+    this.withTransaction(() => {
+      this.db.prepare(`
+        insert into tasks (
+          task_id,
+          title,
+          instructions,
+          task_type,
+          workspace_mode,
+          status,
+          workspace_path,
+          blackboard_version,
+          acpx_session_name,
+          created_at,
+          updated_at
+        ) values (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+      `).run(
+        input.taskId,
+        input.title,
+        input.instructions,
+        input.taskType,
+        input.workspaceMode,
+        input.workspacePath,
+        input.blackboardVersion,
+        input.acpxSessionName,
+        now,
+        now
+      )
+    })
+
+    return this.getTaskOrThrow(input.taskId)
+  }
+
+  getTask(taskId: string): TaskRecord | null {
+    const row = this.db.prepare('select * from tasks where task_id = ?').get(taskId) as TaskRow | undefined
+    return row ? mapTaskRow(row) : null
+  }
+
+  listTasks(): TaskRecord[] {
+    const rows = this.db.prepare('select * from tasks order by created_at asc').all() as unknown as TaskRow[]
+    return rows.map(mapTaskRow)
+  }
+
+  updateTask(taskId: string, patch: Partial<Pick<TaskRecord, 'tmuxSession' | 'tmuxWindow' | 'tmuxPane' | 'resultSummary' | 'resultPayloadPath' | 'errorCode' | 'errorMessage'>>): TaskRecord {
+    const current = this.getTaskOrThrow(taskId)
+    const now = nowIso()
+
+    this.db.prepare(`
+      update tasks
+      set tmux_session = ?,
+          tmux_window = ?,
+          tmux_pane = ?,
+          result_summary = ?,
+          result_payload_path = ?,
+          error_code = ?,
+          error_message = ?,
+          updated_at = ?
+      where task_id = ?
+    `).run(
+      patch.tmuxSession ?? current.tmuxSession,
+      patch.tmuxWindow ?? current.tmuxWindow,
+      patch.tmuxPane ?? current.tmuxPane,
+      patch.resultSummary ?? current.resultSummary,
+      patch.resultPayloadPath ?? current.resultPayloadPath,
+      patch.errorCode ?? current.errorCode,
+      patch.errorMessage ?? current.errorMessage,
+      now,
+      taskId
+    )
+
+    return this.getTaskOrThrow(taskId)
+  }
+
+  transitionTask(taskId: string, nextStatus: Exclude<TaskStatus, 'succeeded' | 'failed' | 'cancelled'>): TaskRecord {
+    this.withTransaction(() => {
+      const current = this.getTaskOrThrow(taskId)
+      this.assertCanTransition(current.status, nextStatus)
+
+      const now = nowIso()
+      const startedAt =
+        nextStatus === 'running' && current.startedAt === null ? now : current.startedAt
+
+      this.db.prepare(`
+        update tasks
+        set status = ?,
+            updated_at = ?,
+            started_at = ?
+        where task_id = ?
+      `).run(nextStatus, now, startedAt, taskId)
+    })
+
+    return this.getTaskOrThrow(taskId)
+  }
+
+  finalizeTask(taskId: string, input: FinalizeTaskInput): TaskRecord {
+    this.withTransaction(() => {
+      const current = this.getTaskOrThrow(taskId)
+
+      if (TERMINAL_TASK_STATUSES.has(current.status)) {
+        if (this.isSameTerminalPayload(current, input)) {
+          return
+        }
+
+        throw new TaskTransitionError(
+          `Task ${taskId} is already terminal with status ${current.status}`
+        )
+      }
+
+      this.assertCanFinalize(current.status, input.status)
+
+      const now = nowIso()
+      this.db.prepare(`
+        update tasks
+        set status = ?,
+            result_summary = ?,
+            result_payload_path = ?,
+            error_code = ?,
+            error_message = ?,
+            updated_at = ?,
+            finished_at = ?
+        where task_id = ?
+      `).run(
+        input.status,
+        input.resultSummary ?? null,
+        input.resultPayloadPath ?? null,
+        input.errorCode ?? null,
+        input.errorMessage ?? null,
+        now,
+        now,
+        taskId
+      )
+    })
+
+    return this.getTaskOrThrow(taskId)
+  }
+
+  publishBlackboard(latestPath: string): BlackboardState {
+    this.withTransaction(() => {
+      const current = this.getBlackboardState()
+      const nextVersion = (current?.version ?? 0) + 1
+      const now = nowIso()
+
+      this.db.prepare(`
+        update blackboard_state
+        set version = ?,
+            latest_path = ?,
+            updated_at = ?
+        where singleton_id = 1
+      `).run(nextVersion, latestPath, now)
+    })
+
+    return this.getBlackboardStateOrThrow()
+  }
+
+  getBlackboardVersion(): number {
+    return this.getBlackboardState()?.version ?? 0
+  }
+
+  getBlackboardState(): BlackboardState | null {
+    const row = this.db
+      .prepare('select version, latest_path, updated_at from blackboard_state where singleton_id = 1')
+      .get() as BlackboardRow | undefined
+
+    if (!row) {
+      return null
+    }
+
+    return {
+      version: row.version,
+      latestPath: row.latest_path,
+      updatedAt: row.updated_at,
+    }
+  }
+
+  private configure(): void {
+    this.db.exec(`
+      pragma journal_mode = wal;
+      pragma synchronous = normal;
+      pragma foreign_keys = on;
+    `)
+  }
+
+  private initialize(): void {
+    this.db.exec(`
+      create table if not exists tasks (
+        task_id text primary key,
+        title text not null,
+        instructions text not null,
+        task_type text not null,
+        workspace_mode text not null,
+        status text not null,
+        workspace_path text not null,
+        blackboard_version integer not null,
+        acpx_session_name text not null,
+        tmux_session text,
+        tmux_window text,
+        tmux_pane text,
+        result_summary text,
+        result_payload_path text,
+        error_code text,
+        error_message text,
+        created_at text not null,
+        updated_at text not null,
+        started_at text,
+        finished_at text
+      );
+
+      create table if not exists blackboard_state (
+        singleton_id integer primary key check (singleton_id = 1),
+        version integer not null,
+        latest_path text,
+        updated_at text not null
+      );
+    `)
+
+    const now = nowIso()
+    this.db.prepare(`
+      insert into blackboard_state (singleton_id, version, latest_path, updated_at)
+      values (1, 0, null, ?)
+      on conflict(singleton_id) do nothing
+    `).run(now)
+  }
+
+  private getTaskOrThrow(taskId: string): TaskRecord {
+    const task = this.getTask(taskId)
+
+    if (!task) {
+      throw new Error(`Task ${taskId} does not exist`)
+    }
+
+    return task
+  }
+
+  private getBlackboardStateOrThrow(): BlackboardState {
+    const state = this.getBlackboardState()
+
+    if (!state) {
+      throw new Error('Blackboard state missing')
+    }
+
+    return state
+  }
+
+  private assertCanTransition(currentStatus: TaskStatus, nextStatus: TaskStatus): void {
+    const allowed = ALLOWED_TRANSITIONS[currentStatus as keyof typeof ALLOWED_TRANSITIONS] ?? []
+    if (!allowed.includes(nextStatus)) {
+      throw new TaskTransitionError(
+        `Cannot transition task from ${currentStatus} to ${nextStatus}`
+      )
+    }
+  }
+
+  private assertCanFinalize(currentStatus: TaskStatus, nextStatus: FinalizeTaskInput['status']): void {
+    if (nextStatus === 'succeeded' && currentStatus !== 'running') {
+      throw new TaskTransitionError(
+        `Cannot finalize task as succeeded from ${currentStatus}`
+      )
+    }
+
+    if (nextStatus === 'cancelled' && currentStatus !== 'cancel_requested') {
+      throw new TaskTransitionError(
+        `Cannot finalize task as cancelled from ${currentStatus}`
+      )
+    }
+
+    if (nextStatus === 'failed' && !['launching', 'running', 'cancel_requested'].includes(currentStatus)) {
+      throw new TaskTransitionError(
+        `Cannot finalize task as failed from ${currentStatus}`
+      )
+    }
+  }
+
+  private isSameTerminalPayload(current: TaskRecord, input: FinalizeTaskInput): boolean {
+    return (
+      current.status === input.status &&
+      current.resultSummary === (input.resultSummary ?? null) &&
+      current.resultPayloadPath === (input.resultPayloadPath ?? null) &&
+      current.errorCode === (input.errorCode ?? null) &&
+      current.errorMessage === (input.errorMessage ?? null)
+    )
+  }
+
+  private withTransaction<T>(fn: () => T): T {
+    this.db.exec('begin immediate')
+
+    try {
+      const result = fn()
+      this.db.exec('commit')
+      return result
+    } catch (error) {
+      this.db.exec('rollback')
+      throw error
+    }
+  }
+}
+
+function mapTaskRow(row: TaskRow): TaskRecord {
+  return {
+    taskId: row.task_id,
+    title: row.title,
+    instructions: row.instructions,
+    taskType: row.task_type,
+    workspaceMode: row.workspace_mode,
+    status: row.status,
+    workspacePath: row.workspace_path,
+    blackboardVersion: row.blackboard_version,
+    acpxSessionName: row.acpx_session_name,
+    tmuxSession: row.tmux_session,
+    tmuxWindow: row.tmux_window,
+    tmuxPane: row.tmux_pane,
+    resultSummary: row.result_summary,
+    resultPayloadPath: row.result_payload_path,
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+  }
+}
+
+function nowIso(): string {
+  return new Date().toISOString()
+}
