@@ -136,19 +136,20 @@ export class WorkerEventObserver {
   }
 
   start(): void {
+    const includeInteractiveTeamContext = this.nativeAgent?.lineage?.sourceKind !== 'job_worker'
     const header = [
       '=== Codex Worker ===',
       `Task: ${this.taskId}`,
       `Title: ${this.title}`,
       `Mode: ${this.workspaceMode} | Type: ${this.taskType}`,
       `Workspace: ${this.workspacePath}`,
-      ...(this.nativeAgent?.teamName ? [`Team: ${this.nativeAgent.teamName}`] : []),
-      ...(this.nativeAgent?.name ? [`Teammate: ${this.nativeAgent.name}`] : []),
-      ...(this.nativeAgent?.roleKey ? [`Role: ${this.nativeAgent.roleKey}`] : []),
+      ...(includeInteractiveTeamContext && this.nativeAgent?.teamName ? [`Team: ${this.nativeAgent.teamName}`] : []),
+      ...(includeInteractiveTeamContext && this.nativeAgent?.name ? [`Teammate: ${this.nativeAgent.name}`] : []),
+      ...(includeInteractiveTeamContext && this.nativeAgent?.roleKey ? [`Role: ${this.nativeAgent.roleKey}`] : []),
       ...(this.nativeAgent?.executor ? [`Executor: ${this.nativeAgent.executor}`] : []),
-      ...(this.nativeAgent?.teamGoal ? [`Team goal: ${this.nativeAgent.teamGoal}`] : []),
-      ...(this.nativeAgent?.roleBrief ? [`Role brief: ${this.nativeAgent.roleBrief}`] : []),
-      ...(this.nativeAgent ? [`Split pane: ${this.nativeAgent.isSplitpane ? 'yes' : 'no'}`] : []),
+      ...(includeInteractiveTeamContext && this.nativeAgent?.teamGoal ? [`Team goal: ${this.nativeAgent.teamGoal}`] : []),
+      ...(includeInteractiveTeamContext && this.nativeAgent?.roleBrief ? [`Role brief: ${this.nativeAgent.roleBrief}`] : []),
+      ...(includeInteractiveTeamContext && this.nativeAgent ? [`Split pane: ${this.nativeAgent.isSplitpane ? 'yes' : 'no'}`] : []),
       `Session: ${this.sessionName}`,
       `Raw events: ${this.artifacts.progressPath}`,
       `Pane log: ${this.artifacts.paneLogPath}`,

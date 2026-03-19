@@ -304,3 +304,73 @@ test('worker observer surfaces team context in the human-readable pane header', 
     rmSync(projectRoot, { recursive: true, force: true })
   }
 })
+
+test('worker observer suppresses interactive team metadata in job worker pane headers', () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-observer-job-worker-'))
+  const artifacts = resolveTaskArtifacts(projectRoot, 'task-job-worker-observe')
+  const observer = new WorkerEventObserver({
+    taskId: 'task-job-worker-observe',
+    title: 'Apply one narrow checkout fix',
+    taskType: 'write',
+    workspaceMode: 'isolated',
+    workspacePath: '/tmp/demo-workspace/.cco/worktrees/task-job-worker-observe',
+    sessionName: 'task-job-worker-observe',
+    artifacts,
+    nativeAgent: {
+      schemaVersion: 1,
+      kind: 'cco-native-agent-request',
+      agentId: 'agent-job-worker-observe',
+      agentType: 'batch-worker',
+      description: 'Apply one narrow checkout fix',
+      prompt: 'Apply one narrow checkout fix only.',
+      runInBackground: true,
+      model: null,
+      cwd: '/tmp/demo-workspace',
+      taskType: 'write',
+      name: 'checkout-batch-worker',
+      teamName: 'checkout',
+      roleKey: 'implement',
+      executor: 'codex',
+      teamGoal: 'Stabilize checkout with a mixed Claude and Codex team.',
+      roleBrief: 'Apply one isolated fix only.',
+      color: 'cyan',
+      isSplitpane: true,
+      lineage: {
+        agentId: 'agent-job-worker-observe',
+        parentAgentId: 'agent-parent',
+        rootAgentId: 'agent-root',
+        depth: 2,
+        sourceKind: 'job_worker',
+        roleName: 'implement',
+      },
+      collaborationContract: {
+        schemaVersion: 1,
+        sourceKind: 'job_worker',
+        contextBudget: 'minimal',
+        summaryPreference: 'compact',
+        defaultEscalationPath: 'capsule_then_raw',
+      },
+      teamContext: {
+        teamConfigPath: '/tmp/demo-workspace/.cco/teams/checkout/config.json',
+        taskListPath: '/tmp/demo-workspace/.cco/teams/checkout/task-list.json',
+        mailboxPath: '/tmp/demo-workspace/.cco/teams/checkout/mailbox.ndjson',
+      },
+    },
+    now: () => new Date('2026-03-19T12:34:56.000Z'),
+  })
+
+  try {
+    observer.start()
+    const paneLog = readFileSync(artifacts.paneLogPath, 'utf8')
+
+    assert.doesNotMatch(paneLog, /Team: checkout/)
+    assert.doesNotMatch(paneLog, /Teammate: checkout-batch-worker/)
+    assert.doesNotMatch(paneLog, /Role: implement/)
+    assert.doesNotMatch(paneLog, /Team goal: Stabilize checkout/)
+    assert.doesNotMatch(paneLog, /Role brief: Apply one isolated fix only\./)
+    assert.doesNotMatch(paneLog, /Split pane: yes/)
+    assert.match(paneLog, /Executor: codex/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})

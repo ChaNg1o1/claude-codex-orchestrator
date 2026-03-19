@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { resolveTaskArtifacts } from '../src/paths.js'
 import { CodexOrchestratorService } from '../src/service.js'
 import { deriveProjectTmuxSessionName } from '../src/tmux.js'
+import { buildTeamMailboxDigest } from '../src/team-runtime.js'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const workerEntryPath = path.join(repoRoot, 'src', 'worker-runner.ts')
@@ -251,6 +252,106 @@ test('service can launch a real tmux-backed worker-runner using a fake acpx bina
     }
     assert.match(dispatched.tmux.sessionName ?? '', /^cco-[a-f0-9]{10}$/)
     assert.match(dispatched.tmux.paneId ?? '', /^%/)
+  } finally {
+    if (originalAcpx === undefined) {
+      delete process.env.CCO_ACPX_BIN
+    } else {
+      process.env.CCO_ACPX_BIN = originalAcpx
+    }
+    bestEffortKillSession(projectRoot)
+    rmSync(projectRoot, { recursive: true, force: true })
+    rmSync(path.dirname(fakeAcpxPath), { recursive: true, force: true })
+  }
+})
+
+test('real job worker smoke keeps pane output compact and skips team coordination artifacts', { timeout: 20_000 }, async () => {
+  const projectRoot = createCommittedGitRepo()
+  const fakeAcpxPath = createFakeAcpxBinary()
+  const originalAcpx = process.env.CCO_ACPX_BIN
+
+  process.env.CCO_ACPX_BIN = fakeAcpxPath
+
+  try {
+    const service = new CodexOrchestratorService({
+      idGenerator: () => 'task-smoke-job-worker',
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    const dispatched = await service.dispatchTask({
+      projectRoot,
+      title: 'Apply one narrow checkout fix',
+      instructions: 'Apply one narrow checkout fix and return a compact result.',
+      taskType: 'write',
+      allowSharedWriteFallback: false,
+      wait: true,
+      timeoutMs: 10_000,
+      agentFacade: {
+        schemaVersion: 1,
+        kind: 'cco-native-agent-request',
+        agentId: 'agent-smoke-job-worker',
+        agentType: 'batch-worker',
+        description: 'Apply one narrow checkout fix',
+        prompt: 'Apply one narrow checkout fix and return a compact result.',
+        runInBackground: true,
+        model: null,
+        cwd: projectRoot,
+        taskType: 'write',
+        name: 'checkout-batch-worker',
+        teamName: 'checkout',
+        roleKey: 'implement',
+        executor: 'codex',
+        teamGoal: 'Stabilize checkout with a mixed Claude and Codex team.',
+        roleBrief: 'Apply one isolated fix only.',
+        planModeRequired: false,
+        color: 'cyan',
+        isSplitpane: true,
+        lineage: {
+          agentId: 'agent-smoke-job-worker',
+          parentAgentId: 'agent-parent',
+          rootAgentId: 'agent-root',
+          depth: 2,
+          sourceKind: 'job_worker',
+          roleName: 'implement',
+        },
+        collaborationContract: {
+          schemaVersion: 1,
+          sourceKind: 'job_worker',
+          contextBudget: 'minimal',
+          summaryPreference: 'compact',
+          defaultEscalationPath: 'capsule_then_raw',
+        },
+        teamContext: {
+          teamName: 'checkout',
+          teamFilePath: path.join(projectRoot, '.cco/teams/checkout'),
+          teamConfigPath: path.join(projectRoot, '.cco/teams/checkout/config.json'),
+          taskListPath: path.join(projectRoot, '.cco/teams/checkout/task-list.json'),
+          mailboxPath: path.join(projectRoot, '.cco/teams/checkout/mailbox.ndjson'),
+          leadAgentId: 'team-lead',
+          teammates: {},
+        },
+      },
+    })
+
+    const artifacts = resolveTaskArtifacts(projectRoot, 'task-smoke-job-worker')
+    const paneLogText = readFileSync(artifacts.paneLogPath, 'utf8')
+    const handoffText = readFileSync(artifacts.handoffPath, 'utf8')
+    const digest = buildTeamMailboxDigest(projectRoot, 'checkout')
+
+    assert.equal(dispatched.timedOut, false)
+    assert.equal(dispatched.task.status, 'succeeded')
+    assert.match(handoffText, /"sourceKind": "job_worker"/)
+    assert.match(handoffText, /"parentNotification": null/)
+    assert.doesNotMatch(paneLogText, /Team: checkout/)
+    assert.doesNotMatch(paneLogText, /Teammate: checkout-batch-worker/)
+    assert.doesNotMatch(paneLogText, /Role: implement/)
+    assert.doesNotMatch(paneLogText, /Team goal: Stabilize checkout/)
+    assert.doesNotMatch(paneLogText, /Role brief: Apply one isolated fix only\./)
+    assert.doesNotMatch(paneLogText, /Split pane: yes/)
+    assert.match(paneLogText, /Executor: codex/)
+    assert.equal(digest.totalEvents, 0)
+    assert.equal(digest.pendingShutdown, false)
+    assert.deepEqual(digest.parentNotifications, [])
   } finally {
     if (originalAcpx === undefined) {
       delete process.env.CCO_ACPX_BIN

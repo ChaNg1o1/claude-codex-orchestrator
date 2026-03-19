@@ -137,7 +137,7 @@ async function main(): Promise<void> {
     })
     atomicWrite(artifacts.handoffPath, `${JSON.stringify(handoff, null, 2)}\n`)
     atomicWrite(artifacts.summaryPath, `${handoff.outcome.summary}\n`)
-    if (nativeAgent) {
+    if (nativeAgent && nativeAgent.lineage.sourceKind !== 'job_worker') {
       recordTeamTaskCompletion({
         projectRoot: parsed.projectRoot,
         metadata: nativeAgent,
@@ -189,7 +189,7 @@ async function main(): Promise<void> {
         errorCode: 'worker_runner_failed',
         errorMessage: message,
       })
-      if (nativeAgent) {
+      if (nativeAgent && nativeAgent.lineage.sourceKind !== 'job_worker') {
         recordTeamTaskCompletion({
           projectRoot: parsed.projectRoot,
           metadata: nativeAgent,
