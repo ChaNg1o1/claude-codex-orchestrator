@@ -16,6 +16,7 @@ test('package metadata exposes the expected CLI and scripts', async () => {
   })
   assert.equal(pkg.scripts.build, 'tsc -p tsconfig.json')
   assert.equal(pkg.scripts.test, 'tsx --test tests/**/*.test.ts tests/**/*.test.mjs')
+  assert.equal(pkg.scripts.benchmark, 'tsx scripts/benchmark.ts')
   assert.equal(pkg.scripts.start, 'node dist/index.js')
 })
 

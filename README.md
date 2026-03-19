@@ -57,6 +57,7 @@ pnpm dev
 ```bash
 pnpm test
 pnpm build
+pnpm benchmark -- --iterations 3
 ```
 
 ### MCP 配置示例
@@ -158,6 +159,7 @@ pnpm dev
 ```bash
 pnpm test
 pnpm build
+pnpm benchmark -- --iterations 3
 ```
 
 ### MCP configuration example

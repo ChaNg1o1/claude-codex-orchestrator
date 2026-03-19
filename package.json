@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "tsx --test tests/**/*.test.ts tests/**/*.test.mjs",
+    "benchmark": "tsx scripts/benchmark.ts",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "install:claude-skill": "node skills/claude-codex-orchestrator/scripts/install.mjs"
