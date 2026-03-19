@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "defaultTeamName": "default",
+  "roles": {
+    "implement": {
+      "executor": "claude"
+    },
+    "review": {
+      "executor": "codex"
+    },
+    "verify": {
+      "executor": "codex"
+    },
+    "investigate": {
+      "executor": "codex"
+    },
+    "synthesize": {
+      "executor": "claude"
+    },
+    "general": {
+      "executor": "claude"
+    }
+  }
+}

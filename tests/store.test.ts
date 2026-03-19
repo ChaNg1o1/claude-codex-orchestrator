@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 
-import { TaskStore, TaskTransitionError } from '../src/store.js'
+import { TaskConflictError, TaskStore, TaskTransitionError } from '../src/store.js'
 
 function createTempStore() {
   const directory = mkdtempSync(path.join(tmpdir(), 'cco-store-'))
@@ -141,18 +141,114 @@ test('task finalization is idempotent for the same terminal payload', () => {
   }
 })
 
-test('blackboard publication increments monotonically', () => {
+test('task store allows concurrent read tasks but rejects overlapping non-read tasks', () => {
+  const { directory, store } = createTempStore()
+
+  try {
+    store.createTask({
+      taskId: 'task-read-1',
+      title: 'Read one',
+      instructions: 'Inspect logs.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: '/tmp/demo-repo',
+      blackboardVersion: 0,
+      acpxSessionName: 'task-read-1',
+    })
+    store.createTask({
+      taskId: 'task-read-2',
+      title: 'Read two',
+      instructions: 'Inspect code.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: '/tmp/demo-repo',
+      blackboardVersion: 0,
+      acpxSessionName: 'task-read-2',
+    })
+    store.createTask({
+      taskId: 'task-write-1',
+      title: 'Write one',
+      instructions: 'Implement a fix.',
+      taskType: 'write',
+      workspaceMode: 'isolated',
+      workspacePath: '/tmp/demo-repo/.cco/worktrees/task-write-1',
+      blackboardVersion: 1,
+      acpxSessionName: 'task-write-1',
+    })
+
+    assert.throws(
+      () =>
+        store.createTask({
+          taskId: 'task-write-2',
+          title: 'Write two',
+          instructions: 'Implement another fix.',
+          taskType: 'hybrid',
+          workspaceMode: 'isolated',
+          workspacePath: '/tmp/demo-repo/.cco/worktrees/task-write-2',
+          blackboardVersion: 1,
+          acpxSessionName: 'task-write-2',
+        }),
+      (error: unknown) => error instanceof TaskConflictError
+    )
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('blackboard version reservation is monotonic and finalize uses the reserved version once', () => {
   const { directory, store } = createTempStore()
 
   try {
     assert.equal(store.getBlackboardVersion(), 0)
 
-    const first = store.publishBlackboard('/tmp/demo-repo/.cco/blackboard/history/0001.md')
-    const second = store.publishBlackboard('/tmp/demo-repo/.cco/blackboard/history/0002.md')
+    const firstReservation = store.reserveBlackboardVersion()
+    assert.equal(firstReservation.version, 1)
+    assert.equal(store.getBlackboardVersion(), 0)
+
+    const first = store.finalizeBlackboardPublication({
+      version: firstReservation.version,
+      latestPath: '/tmp/demo-repo/.cco/blackboard/history/0001.md',
+    })
+    const secondReservation = store.reserveBlackboardVersion()
+    const second = store.finalizeBlackboardPublication({
+      version: secondReservation.version,
+      latestPath: '/tmp/demo-repo/.cco/blackboard/history/0002.md',
+    })
 
     assert.equal(first.version, 1)
+    assert.equal(secondReservation.version, 2)
     assert.equal(second.version, 2)
     assert.equal(store.getBlackboardVersion(), 2)
+    assert.equal(store.getBlackboardState()?.latestPath, '/tmp/demo-repo/.cco/blackboard/history/0002.md')
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('blackboard finalization rejects stale reserved versions', () => {
+  const { directory, store } = createTempStore()
+
+  try {
+    const firstReservation = store.reserveBlackboardVersion()
+    const secondReservation = store.reserveBlackboardVersion()
+
+    const published = store.finalizeBlackboardPublication({
+      version: secondReservation.version,
+      latestPath: '/tmp/demo-repo/.cco/blackboard/history/0002.md',
+    })
+
+    assert.equal(published.version, 2)
+    assert.throws(
+      () =>
+        store.finalizeBlackboardPublication({
+          version: firstReservation.version,
+          latestPath: '/tmp/demo-repo/.cco/blackboard/history/0001.md',
+        }),
+      /stale blackboard version 1/
+    )
+    assert.equal(store.getBlackboardState()?.version, 2)
     assert.equal(store.getBlackboardState()?.latestPath, '/tmp/demo-repo/.cco/blackboard/history/0002.md')
   } finally {
     store.close()

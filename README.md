@@ -1,81 +1,67 @@
 # Claude Codex Orchestrator
 
-Claude Code delegates bounded tasks to Codex through:
+[English](#english) | [中文](#中文)
+
+---
+
+## 中文
+
+Claude Codex Orchestrator 是一个独立的 MCP stdio server，用来让 Claude Code 以**可持久、可观测、可恢复**的方式把有边界的任务委派给 Codex，同时仍然由 Claude 负责统一编排。
 
 ```text
 Claude Code subagent -> MCP tool -> orchestrator -> acpx -> codex-acp -> Codex
 ```
 
-This project is a standalone MCP stdio server that gives Claude Code a durable, inspectable, high-reliability way to hand work to Codex while keeping Claude as the only orchestrator.
+### 核心能力
 
-## What it does
+- 为每个项目在 `<projectRoot>/.cco/` 下持久化任务状态
+- 维护只读共享 blackboard，由 Claude 统一发布上下文
+- 基于渐进式上下文披露生成 worker-facing context pack，减少初始上下文体积
+- 写任务默认使用隔离 git worktree
+- 通过 `acpx codex` 启动 Codex worker
+- 所有 worker 都可通过 tmux 观察
+- 暴露类原生 Claude 风格的 Agent facade：`Agent`、`AgentClose`、`AgentStatus`、`AgentWait`、`AgentResult`、`AgentEvents`
+- 暴露 digest-first 团队协作面：`TeamContext`、`TeammateMailbox`、`MailboxDigest`、`SendMessage`
+- 支持 `source_kind=job_worker` 的窄任务 worker，默认走更严格的最小上下文与更紧凑的 completion payload
 
-- Stores per-project task state under `<projectRoot>/.cco/`
-- Publishes a read-only shared blackboard that only Claude updates
-- Runs write tasks in isolated git worktrees by default
-- Falls back to an isolated snapshot-baseline repo when a git repo exists but has no resolvable `HEAD` yet
-- Runs each Codex worker through `acpx codex`
-- Exposes every worker through tmux
-- Returns structured task state back to Claude through MCP
-- Supports both built `dist/` runtime and `tsx`-based dev runtime
+### 适用场景
 
-## Runtime model
+- 需要让 Claude Code 安全委派子任务给 Codex
+- 希望任务状态、结果和日志具备可检查性与可恢复性
+- 希望在多 worker 场景下保持 Claude 作为唯一调度者
+- 希望把团队协作默认收敛到 digest，而不是反复读取完整 mailbox 历史
 
-Each delegated target repo gets a local control directory:
+### 环境要求
 
-```text
-<projectRoot>/.cco/
-  blackboard/
-    latest.md
-    history/
-  tasks/
-    <taskId>/
-      request.json
-      prompt.md
-      progress.ndjson
-      pane.log
-      result.json
-      patch.diff
-      summary.md
-  worktrees/
-  state.sqlite
-```
-
-Claude remains the coordinator:
-
-- workers can read the shared blackboard
-- workers cannot update the blackboard
-- workers do not orchestrate other workers
-- Claude decides what context gets republished between tasks
-
-## Requirements
-
-- Node.js 22+ recommended
+- Node.js 22+
 - `pnpm`
 - `tmux`
 - `acpx`
-- a working `codex-acp` setup behind `acpx codex`
+- 可用的 `codex-acp` / `acpx codex` 环境
 
-## Install
+### 安装
 
 ```bash
 pnpm install
 pnpm build
 ```
 
-For local development:
+开发模式：
 
 ```bash
 pnpm dev
 ```
 
-`pnpm dev` works without a build; the orchestrator will launch the TypeScript worker through `node --import tsx`.
+### 验证
 
-## Claude Code MCP configuration
+```bash
+pnpm test
+pnpm build
+```
 
-Claude Code loads project MCP config from `.mcp.json`.
+### MCP 配置示例
 
-Production example:
+生产环境：
 
 ```json
 {
@@ -90,7 +76,7 @@ Production example:
 }
 ```
 
-Development example:
+开发环境：
 
 ```json
 {
@@ -107,81 +93,113 @@ Development example:
 }
 ```
 
-Ready-to-copy examples live in [examples/claude-code/.mcp.json](/Users/chang1o/Code/claude-codex-orchestrator/examples/claude-code/.mcp.json).
+更多示例见 `examples/claude-code/` 与 `skills/claude-codex-orchestrator/`。
 
-## Claude Code subagent example
+### 协作约定
 
-From the Claude Code 2.1.72 decompiled client, agent files are loaded from:
+- `TeammateMailbox` 默认返回 digest-first 视图；只有确实需要原始消息时才显式传 `mode=full`
+- `MailboxDigest` / `TeammateMailbox` 的 digest 现在会暴露结构化 `parentNotifications`，让父 agent 不必扫描完整 mailbox 就能消费子任务完成信号
+- `AgentClose` 表示显式 close 请求；`closed=true` 只在 close 请求后进入 terminal 才成立
+- resumed terminal subagent 的 `resume_context` 会稳定带上 `handoff_path`、`continuation_digest` 和 `parent_notification`
+- `job_worker` 用于极窄、可批量串联的任务，默认抑制不必要的 team runtime 协调元数据
 
-- `~/.claude/agents`
-- `<project>/.claude/agents`
+---
 
-An example subagent prompt is provided at [examples/claude-code/codex-worker-agent.md](/Users/chang1o/Code/claude-codex-orchestrator/examples/claude-code/codex-worker-agent.md).
+## English
 
-The intended workflow is:
+Claude Codex Orchestrator is a standalone MCP stdio server that gives Claude Code a **durable, inspectable, and recoverable** way to delegate bounded work to Codex while keeping Claude as the only orchestrator.
 
-1. Claude decides whether work should be delegated.
-2. Claude optionally republishes synthesized context with `publish_shared_context`.
-3. The subagent calls `dispatch_codex_task`.
-4. Claude or the subagent polls `get_codex_task` and `reconcile_codex_task`.
-5. Claude reads `summary.md`, `result.json`, and optional `patch.diff`, then decides what to do next.
-
-## tmux behavior
-
-The orchestrator supports two operational tmux modes plus an auto mode:
-
-- `auto` (default)
-  - if the MCP server was started inside tmux and `TMUX_PANE` exists, workers open in a new split pane
-  - otherwise workers open in a background window under a project-specific tmux session
-- `window`
-  - always launch in a background window
-- `split`
-  - force split-pane mode
-  - requires `TMUX_PANE`
-
-Environment variables:
-
-- `CCO_TMUX_MODE=auto|window|split`
-- `CCO_TMUX_SPLIT_DIRECTION=right|below`
-- `CCO_ACPX_BIN=/absolute/path/to/acpx`
-
-Example:
-
-```bash
-CCO_TMUX_MODE=split CCO_TMUX_SPLIT_DIRECTION=right node dist/index.js
+```text
+Claude Code subagent -> MCP tool -> orchestrator -> acpx -> codex-acp -> Codex
 ```
 
-## MCP tools
+### Core capabilities
 
-- `dispatch_codex_task`
-- `get_codex_task`
-- `list_codex_tasks`
-- `publish_shared_context`
-- `get_shared_context`
-- `cancel_codex_task`
-- `list_tmux_targets`
-- `reconcile_codex_task`
+- Stores per-project task state under `<projectRoot>/.cco/`
+- Publishes a read-only shared blackboard that Claude controls
+- Builds a progressive-disclosure worker context pack to keep initial prompts small
+- Runs write tasks in isolated git worktrees by default
+- Launches Codex workers through `acpx codex`
+- Exposes every worker through tmux for observability
+- Provides a native-like Claude-facing facade: `Agent`, `AgentClose`, `AgentStatus`, `AgentWait`, `AgentResult`, `AgentEvents`
+- Provides digest-first team coordination tools: `TeamContext`, `TeammateMailbox`, `MailboxDigest`, `SendMessage`
+- Supports narrow `source_kind=job_worker` dispatches with stricter minimal-context defaults and compact completion payloads
 
-## Reliability properties
+### When to use it
 
-What is covered by automated verification in this repo:
+- You want Claude Code to safely delegate bounded tasks to Codex
+- You need durable task state, logs, and result handoff artifacts
+- You want Claude to remain the single coordinator in a multi-worker flow
+- You want mailbox coordination to stay digest-first instead of replaying full mailbox history by default
 
-- MCP stdio handshake and real tool calls
-- SQLite-backed task state transitions
-- blackboard publication
-- workspace selection and git worktree planning
-- tmux window mode and split-pane planning
-- a real tmux-backed worker-runner smoke using a fake `acpx` binary
+### Requirements
 
-What still depends on your environment:
+- Node.js 22+
+- `pnpm`
+- `tmux`
+- `acpx`
+- A working `codex-acp` setup behind `acpx codex`
 
-- real `acpx codex` authentication/session health
-- real Codex output semantics through `codex-acp`
-- whatever merge workflow Claude uses after consuming `patch.diff`
+### Install
 
-## Verification
+```bash
+pnpm install
+pnpm build
+```
+
+For local development:
+
+```bash
+pnpm dev
+```
+
+### Verify
 
 ```bash
 pnpm test
 pnpm build
 ```
+
+### MCP configuration example
+
+Production:
+
+```json
+{
+  "mcpServers": {
+    "claude-codex-orchestrator": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/claude-codex-orchestrator/dist/index.js"
+      ]
+    }
+  }
+}
+```
+
+Development:
+
+```json
+{
+  "mcpServers": {
+    "claude-codex-orchestrator": {
+      "command": "node",
+      "args": [
+        "--import",
+        "tsx",
+        "/ABSOLUTE/PATH/TO/claude-codex-orchestrator/src/index.ts"
+      ]
+    }
+  }
+}
+```
+
+See `examples/claude-code/` and `skills/claude-codex-orchestrator/` for ready-to-copy examples.
+
+### Collaboration conventions
+
+- `TeammateMailbox` is digest-first by default; pass `mode=full` only when the digest says you need raw mailbox history
+- `MailboxDigest` and the digest view of `TeammateMailbox` now expose structured `parentNotifications` so parent agents can react to child completion without replaying the full mailbox
+- `AgentClose` represents an explicit close request; `closed=true` is only set after that request later reaches a terminal task state
+- resumed terminal subagents return a stable `resume_context` with `handoff_path`, `continuation_digest`, and `parent_notification`
+- `job_worker` is for narrow batch-style work and suppresses unnecessary interactive team-runtime baggage by default

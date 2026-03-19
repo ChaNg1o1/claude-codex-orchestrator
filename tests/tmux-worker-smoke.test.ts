@@ -35,8 +35,16 @@ import path from 'node:path'
 const args = process.argv.slice(2)
 const cwdIndex = args.indexOf('--cwd')
 const workspacePath = cwdIndex >= 0 ? args[cwdIndex + 1] : process.cwd()
+const sessionIndex = args.indexOf('-s')
+const sessionName = sessionIndex >= 0 ? args[sessionIndex + 1] : 'task-smoke-real'
+
+if (args.includes('--help')) {
+  console.log('fake acpx help')
+  process.exit(0)
+}
 
 if (args.includes('sessions') && args.includes('ensure')) {
+  console.log(sessionName + '\\t(created)')
   console.log(JSON.stringify({ type: 'session_ensured' }))
   process.exit(0)
 }
@@ -50,32 +58,121 @@ if (promptIndex === -1) {
 const promptPath = args[promptIndex + 1]
 const prompt = readFileSync(promptPath, 'utf8')
 
-function extractPath(prefix) {
-  const line = prompt.split('\\n').find((entry) => entry.startsWith(prefix))
-  if (!line) {
-    throw new Error('missing prompt line: ' + prefix)
-  }
-  return line.slice(prefix.length).replace(/\\.$/, '')
+if (!prompt.includes('CCO_RESULT_JSON:')) {
+  throw new Error('missing CCO_RESULT_JSON contract in prompt')
 }
 
-const resultPath = extractPath('- Write your final structured outcome to ')
-const summaryPath = extractPath('- Write a concise human summary to ')
-
-mkdirSync(path.dirname(resultPath), { recursive: true })
 appendFileSync(path.join(workspacePath, 'README.md'), 'worker change\\n')
-writeFileSync(
-  resultPath,
-  JSON.stringify(
-    {
-      status: 'succeeded',
-      summary: 'Fake acpx completed successfully.',
+console.log(
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    result: {
+      sessionId: sessionName,
+      modes: {
+        currentModeId: 'auto',
+      },
+      models: {
+        currentModelId: 'gpt-5.4',
+      },
     },
-    null,
-    2
-  )
+  })
 )
-writeFileSync(summaryPath, 'Fake acpx summary\\n')
-console.log(JSON.stringify({ type: 'task_complete', ok: true }))
+console.log(
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sessionName,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-smoke',
+        title: 'Run append worker change',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: {
+          process_id: '7331',
+        },
+      },
+    },
+  })
+)
+console.log(
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sessionName,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: 'Applying the requested tracked-file change.',
+        },
+      },
+    },
+  })
+)
+console.log(
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: {
+      sessionId: sessionName,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-smoke',
+        status: 'completed',
+        rawOutput: {
+          exit_code: 0,
+          duration: {
+            secs: 0,
+            nanos: 24000000,
+          },
+        },
+      },
+    },
+  })
+)
+const finalMessage = 'CCO_RESULT_JSON:' + JSON.stringify({
+  status: 'succeeded',
+  summary: 'Fake acpx completed successfully.',
+  changedFiles: ['README.md'],
+  verification: [
+    {
+      command: "printf 'worker change'",
+      status: 'passed',
+      details: 'Simulated worker mutation recorded in README.md.',
+    },
+  ],
+})
+for (const chunk of finalMessage.match(/.{1,18}/g) ?? []) {
+  console.log(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sessionName,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: chunk,
+          },
+        },
+      },
+    })
+  )
+}
+console.log(
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    result: {
+      stopReason: 'completed',
+    },
+  })
+)
 `,
     'utf8'
   )
@@ -122,15 +219,36 @@ test('service can launch a real tmux-backed worker-runner using a fake acpx bina
     const requestText = readFileSync(artifacts.requestPath, 'utf8')
     const promptText = readFileSync(artifacts.promptPath, 'utf8')
     const resultText = readFileSync(artifacts.resultPath, 'utf8')
-    const patchText = readFileSync(artifacts.patchPath, 'utf8')
+    const handoffText = readFileSync(artifacts.handoffPath, 'utf8')
+    const paneLogText = readFileSync(artifacts.paneLogPath, 'utf8')
+    const handoff = JSON.parse(handoffText) as {
+      changes?: {
+        patchPath?: string | null
+      }
+    }
 
     assert.equal(dispatched.timedOut, false)
     assert.equal(dispatched.task.status, 'succeeded')
     assert.equal(dispatched.task.workspaceMode, 'isolated')
+    assert.equal(dispatched.task.resultPayloadPath, artifacts.handoffPath)
+    assert.equal(dispatched.handoff?.outcome.status, 'succeeded')
     assert.match(requestText, /task-smoke-real/)
     assert.match(promptText, /keep docs untouched/)
     assert.match(resultText, /Fake acpx completed successfully/)
-    assert.match(patchText, /worker change/)
+    assert.match(resultText, /README\.md/)
+    assert.match(resultText, /printf 'worker change'/)
+    assert.match(handoffText, /cco-task-handoff/)
+    assert.match(handoffText, /README.md/)
+    assert.match(handoffText, /Continue from .*handoff\.json\./)
+    assert.match(paneLogText, /Codex Worker/)
+    assert.match(paneLogText, /tool start \| execute \| pid=7331 \| Run append worker change/)
+    assert.match(paneLogText, /done \| succeeded \| Fake acpx completed successfully\./)
+    assert.doesNotMatch(paneLogText, /"sessionUpdate":"tool_call"/)
+    assert.ok(handoff.changes?.patchPath === null || handoff.changes?.patchPath === artifacts.patchPath)
+    if (handoff.changes?.patchPath) {
+      const patchText = readFileSync(handoff.changes.patchPath, 'utf8')
+      assert.match(patchText, /worker change/)
+    }
     assert.match(dispatched.tmux.sessionName ?? '', /^cco-[a-f0-9]{10}$/)
     assert.match(dispatched.tmux.paneId ?? '', /^%/)
   } finally {

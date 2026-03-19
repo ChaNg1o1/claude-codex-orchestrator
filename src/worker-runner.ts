@@ -1,23 +1,23 @@
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { buildEnsureAcpxSessionCommand, buildPromptAcpxCommand } from './acpx.js'
-import { resolveStateDbPath, resolveTaskArtifacts } from './paths.js'
+import { parseAcpxPromptOutput } from './acpx-result.js'
+import { readAgentFacadeMetadata } from './agent-facade.js'
+import { resolveSharedSkillsVersionManifestPath, resolveStateDbPath, resolveTaskArtifacts } from './paths.js'
+import { buildTaskHandoffArtifact, normalizeTaskResultPayload } from './result-handoff.js'
 import { TaskStore } from './store.js'
+import { recordTeamTaskCompletion } from './team-runtime.js'
+import type { TaskResultPayload } from './types.js'
+import { WorkerEventObserver } from './worker-observability.js'
 
 export interface BuildWorkerRunnerShellCommandInput {
   projectRoot: string
   taskId: string
   workerEntryPath?: string
-}
-
-interface WorkerResultPayload {
-  status: 'succeeded' | 'failed' | 'cancelled'
-  summary: string
-  errorCode?: string | undefined
-  errorMessage?: string | undefined
 }
 
 export function buildWorkerRunnerShellCommand(
@@ -49,9 +49,11 @@ async function main(): Promise<void> {
   const parsed = parseArgs(process.argv.slice(2))
   const store = new TaskStore(resolveStateDbPath(parsed.projectRoot))
   const artifacts = resolveTaskArtifacts(parsed.projectRoot, parsed.taskId)
+  const nativeAgent = readAgentFacadeMetadata(artifacts.requestPath)
+  let observer: WorkerEventObserver | null = null
+  let task = store.getTask(parsed.taskId)
 
   try {
-    const task = store.getTask(parsed.taskId)
     if (!task) {
       throw new Error(`Unknown task ${parsed.taskId}`)
     }
@@ -61,64 +63,142 @@ async function main(): Promise<void> {
     }
 
     mkdirSync(artifacts.taskDir, { recursive: true })
+    observer = new WorkerEventObserver({
+      taskId: task.taskId,
+      title: task.title,
+      taskType: task.taskType,
+      workspaceMode: task.workspaceMode,
+      workspacePath: task.workspacePath,
+      sessionName: task.acpxSessionName,
+      artifacts,
+      nativeAgent,
+    })
+    observer.start()
+    observer.notePhase('ensure_session', 'Ensuring acpx session')
 
     await runStreamingCommand(
       buildEnsureAcpxSessionCommand({
         workspacePath: task.workspacePath,
         sessionName: task.acpxSessionName,
       }),
-      artifacts.progressPath
+      observer
     )
 
+    observer.notePhase('dispatch_prompt', 'Dispatching task prompt to Codex')
     const promptRun = await runStreamingCommand(
       buildPromptAcpxCommand({
         workspacePath: task.workspacePath,
         sessionName: task.acpxSessionName,
         promptPath: artifacts.promptPath,
       }),
-      artifacts.progressPath
+      observer
     )
+    const parsedPromptOutput = parseAcpxPromptOutput(promptRun.stdout)
+    const parsedResultCandidate = isRecord(parsedPromptOutput.structuredResult)
+      ? parsedPromptOutput.structuredResult
+      : null
 
-    const payload = ensureResultPayload(artifacts.resultPath, {
-      status: promptRun.exitCode === 0 ? 'succeeded' : 'failed',
-      summary:
-        promptRun.exitCode === 0
-          ? 'Codex task finished without an explicit result payload; generated fallback summary.'
-          : 'Codex task failed before writing an explicit result payload.',
-      errorCode: promptRun.exitCode === 0 ? undefined : 'acpx_prompt_failed',
-      errorMessage: promptRun.exitCode === 0 ? undefined : promptRun.stderr || 'acpx prompt command failed',
+    const result = ensureResultPayload(artifacts.resultPath, {
+      ...buildPromptFallback(parsedPromptOutput, promptRun.stderr, promptRun.exitCode),
+      ...(parsedResultCandidate ?? {}),
     })
+    const detectedChangedFiles = await collectChangedFiles(task.workspacePath)
 
     if (task.workspaceMode === 'isolated') {
       await writePatchIfChanged(task.workspacePath, artifacts.patchPath)
     }
 
-    atomicWrite(artifacts.summaryPath, `${payload.summary}\n`)
-
-    store.finalizeTask(parsed.taskId, {
-      status: payload.status,
-      resultSummary: payload.summary,
-      resultPayloadPath: artifacts.resultPath,
-      errorCode: payload.errorCode,
-      errorMessage: payload.errorMessage,
+    const pinnedSharedContextManifestPath = resolvePinnedSharedContextManifestPath(
+      parsed.projectRoot,
+      task.blackboardVersion
+    )
+    const handoff = buildTaskHandoffArtifact({
+      task,
+      artifacts,
+      result,
+      detectedChangedFiles,
+      sharedContextManifestPath: pinnedSharedContextManifestPath,
+      patchAvailable: existsSync(artifacts.patchPath),
+      metadata: nativeAgent,
     })
+
+    observer.complete({
+      status: handoff.outcome.status,
+      summary: handoff.outcome.summary,
+      ...(handoff.outcome.errorMessage ? { errorMessage: handoff.outcome.errorMessage } : {}),
+    })
+
+    const finalized = store.finalizeTask(parsed.taskId, {
+      status: handoff.outcome.status,
+      resultSummary: handoff.outcome.summary,
+      resultPayloadPath: artifacts.handoffPath,
+      errorCode: handoff.outcome.errorCode ?? undefined,
+      errorMessage: handoff.outcome.errorMessage ?? undefined,
+    })
+    atomicWrite(artifacts.handoffPath, `${JSON.stringify(handoff, null, 2)}\n`)
+    atomicWrite(artifacts.summaryPath, `${handoff.outcome.summary}\n`)
+    if (nativeAgent) {
+      recordTeamTaskCompletion({
+        projectRoot: parsed.projectRoot,
+        metadata: nativeAgent,
+        task: finalized,
+        handoff,
+        summary: handoff.outcome.summary,
+        status: finalized.status,
+      })
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    ensureResultPayload(artifacts.resultPath, {
+    const result = ensureResultPayload(artifacts.resultPath, {
       status: 'failed',
       summary: 'Worker runner failed before task completion.',
       errorCode: 'worker_runner_failed',
       errorMessage: message,
     })
-    atomicWrite(artifacts.summaryPath, 'Worker runner failed before task completion.\n')
+    const handoff = task
+      ? buildTaskHandoffArtifact({
+          task,
+          artifacts,
+          result,
+          detectedChangedFiles: [],
+          sharedContextManifestPath: resolvePinnedSharedContextManifestPath(
+            parsed.projectRoot,
+            task.blackboardVersion
+          ),
+          patchAvailable: existsSync(artifacts.patchPath),
+          metadata: nativeAgent,
+        })
+      : null
+
+    if (handoff) {
+      atomicWrite(artifacts.handoffPath, `${JSON.stringify(handoff, null, 2)}\n`)
+      atomicWrite(artifacts.summaryPath, `${handoff.outcome.summary}\n`)
+    } else {
+      atomicWrite(artifacts.summaryPath, 'Worker runner failed before task completion.\n')
+    }
+    observer?.complete({
+      status: 'failed',
+      summary: 'Worker runner failed before task completion.',
+      errorMessage: message,
+    })
     try {
-      store.finalizeTask(parsed.taskId, {
+      const finalized = store.finalizeTask(parsed.taskId, {
         status: 'failed',
-        resultSummary: 'Worker runner failed before task completion.',
-        resultPayloadPath: artifacts.resultPath,
+        resultSummary: handoff?.outcome.summary ?? 'Worker runner failed before task completion.',
+        resultPayloadPath: handoff ? artifacts.handoffPath : artifacts.resultPath,
         errorCode: 'worker_runner_failed',
         errorMessage: message,
       })
+      if (nativeAgent) {
+        recordTeamTaskCompletion({
+          projectRoot: parsed.projectRoot,
+          metadata: nativeAgent,
+          task: finalized,
+          handoff,
+          summary: finalized.resultSummary ?? 'Worker runner failed before task completion.',
+          status: finalized.status,
+        })
+      }
     } catch {
       // Preserve the original error path; the task may already be terminal.
     }
@@ -151,8 +231,8 @@ function parseArgs(argv: string[]): { projectRoot: string; taskId: string } {
 
 async function runStreamingCommand(
   command: string[],
-  progressPath: string
-): Promise<{ exitCode: number; stderr: string }> {
+  observer: WorkerEventObserver
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const [file, ...args] = command
     if (!file) {
@@ -163,40 +243,73 @@ async function runStreamingCommand(
       stdio: 'pipe',
     })
 
+    let stdout = ''
     let stderr = ''
 
     child.stdout.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString()
-      appendFileSync(progressPath, text)
-      process.stdout.write(text)
+      stdout += text
+      observer.handleStdout(text)
     })
 
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString()
       stderr += text
-      process.stderr.write(text)
+      observer.handleStderr(text)
     })
 
     child.on('error', reject)
     child.on('close', (code: number | null) => {
+      observer.flushPending()
       resolve({
         exitCode: code ?? 1,
+        stdout,
         stderr,
       })
     })
   })
 }
 
-function ensureResultPayload(
-  resultPath: string,
-  fallback: WorkerResultPayload
-): WorkerResultPayload {
-  if (existsSync(resultPath)) {
-    return JSON.parse(readFileSync(resultPath, 'utf8')) as WorkerResultPayload
+function buildPromptFallback(
+  parsedOutput: ReturnType<typeof parseAcpxPromptOutput>,
+  stderr: string,
+  exitCode: number
+): TaskResultPayload {
+  if (exitCode === 0) {
+    return {
+      status: 'succeeded',
+      summary: 'Codex task finished without an explicit structured result; generated fallback summary.',
+    }
   }
 
-  atomicWrite(resultPath, JSON.stringify(fallback, null, 2))
-  return fallback
+  if (parsedOutput.stopReason === 'cancelled' || parsedOutput.permissionOutcome === 'abort') {
+    return {
+      status: 'failed',
+      summary: 'Codex task was cancelled before returning a structured result.',
+      errorCode: 'acpx_prompt_cancelled',
+      errorMessage: stderr || 'acpx prompt command was cancelled',
+    }
+  }
+
+  return {
+    status: 'failed',
+    summary: 'Codex task failed before returning a structured result.',
+    errorCode: 'acpx_prompt_failed',
+    errorMessage: stderr || 'acpx prompt command failed',
+  }
+}
+
+function ensureResultPayload(
+  resultPath: string,
+  fallback: TaskResultPayload
+): TaskResultPayload {
+  if (existsSync(resultPath)) {
+    return normalizeTaskResultPayload(JSON.parse(readFileSync(resultPath, 'utf8')), fallback)
+  }
+
+  const normalized = normalizeTaskResultPayload(fallback, fallback)
+  atomicWrite(resultPath, JSON.stringify(normalized, null, 2))
+  return normalized
 }
 
 async function writePatchIfChanged(workspacePath: string, patchPath: string): Promise<void> {
@@ -242,9 +355,47 @@ async function runBufferedCommand(
   })
 }
 
+async function collectChangedFiles(workspacePath: string): Promise<string[]> {
+  const result = await runBufferedCommand('git', [
+    '-c',
+    'core.quotepath=false',
+    '-C',
+    workspacePath,
+    'status',
+    '--short',
+    '--untracked-files=all',
+    '--no-renames',
+    '--',
+  ])
+
+  if (result.exitCode !== 0) {
+    return []
+  }
+
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => {
+      const match = line.match(/^[ MADRCU?!]{2}\s+(.*)$/)
+      return match?.[1]?.trim() ?? null
+    })
+    .filter((value): value is string => Boolean(value))
+}
+
+function resolvePinnedSharedContextManifestPath(
+  projectRoot: string,
+  blackboardVersion: number
+): string | null {
+  const manifestPath = resolveSharedSkillsVersionManifestPath(projectRoot, blackboardVersion)
+  if (!existsSync(manifestPath)) {
+    return null
+  }
+
+  return manifestPath
+}
+
 function atomicWrite(targetPath: string, content: string): void {
   mkdirSync(path.dirname(targetPath), { recursive: true })
-  const tempPath = `${targetPath}.tmp-${process.pid}`
+  const tempPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`
   writeFileSync(tempPath, content, 'utf8')
   renameSync(tempPath, targetPath)
 }
@@ -261,6 +412,10 @@ function buildWorkerRunnerEnvironmentAssignments(): string[] {
 
 function shellEscape(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object'
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {

@@ -6,6 +6,7 @@ import {
   buildEnsureAcpxSessionCommand,
   buildPromptAcpxCommand,
 } from '../src/acpx.js'
+import { parseAcpxPromptOutput } from '../src/acpx-result.js'
 import { buildWorkerRunnerShellCommand } from '../src/worker-runner.js'
 
 test('acpx command builders use the expected codex session flow', () => {
@@ -92,4 +93,57 @@ test('worker runner shell command supports tsx-backed TypeScript entrypoints and
       process.env.CCO_ACPX_BIN = original
     }
   }
+})
+
+test('acpx prompt output parser extracts the last structured worker result', () => {
+  const stdout = [
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: 'Working on it. ',
+          },
+        },
+      },
+    }),
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: 'CCO_RESULT_JSON:{"status":"succeeded","summary":"Parsed from message","verification":[{"command":"echo ok","status":"passed"}]}',
+          },
+        },
+      },
+    }),
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      result: {
+        stopReason: 'completed',
+      },
+    }),
+  ].join('\n')
+
+  const parsed = parseAcpxPromptOutput(stdout)
+
+  assert.equal(parsed.stopReason, 'completed')
+  assert.equal(parsed.permissionOutcome, null)
+  assert.deepEqual(parsed.structuredResult, {
+    status: 'succeeded',
+    summary: 'Parsed from message',
+    verification: [
+      {
+        command: 'echo ok',
+        status: 'passed',
+      },
+    ],
+  })
 })

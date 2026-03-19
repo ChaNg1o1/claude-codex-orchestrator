@@ -10,7 +10,8 @@
     "build": "tsc -p tsconfig.json",
     "test": "tsx --test tests/**/*.test.ts tests/**/*.test.mjs",
     "start": "node dist/index.js",
-    "dev": "tsx src/index.ts"
+    "dev": "tsx src/index.ts",
+    "install:claude-skill": "node skills/claude-codex-orchestrator/scripts/install.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

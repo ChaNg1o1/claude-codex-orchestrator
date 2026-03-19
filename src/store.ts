@@ -39,13 +39,25 @@ interface TaskRow {
 interface BlackboardRow {
   version: number
   latest_path: string | null
+  next_version: number
   updated_at: string
+}
+
+export interface ReservedBlackboardVersion {
+  version: number
 }
 
 export class TaskTransitionError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'TaskTransitionError'
+  }
+}
+
+export class TaskConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TaskConflictError'
   }
 }
 
@@ -67,6 +79,25 @@ export class TaskStore {
     const now = nowIso()
 
     this.withTransaction(() => {
+      if (input.taskType !== 'read') {
+        const conflict = this.db
+          .prepare(`
+            select task_id, title, status
+            from tasks
+            where task_type != 'read'
+              and status not in ('succeeded', 'failed', 'cancelled')
+            order by created_at asc
+            limit 1
+          `)
+          .get() as { task_id: string; title: string; status: TaskStatus } | undefined
+
+        if (conflict) {
+          throw new TaskConflictError(
+            `Cannot create ${input.taskType} task while non-read task ${conflict.task_id} (${conflict.title}) is ${conflict.status}`
+          )
+        }
+      }
+
       this.db.prepare(`
         insert into tasks (
           task_id,
@@ -201,19 +232,47 @@ export class TaskStore {
     return this.getTaskOrThrow(taskId)
   }
 
-  publishBlackboard(latestPath: string): BlackboardState {
+  reserveBlackboardVersion(): ReservedBlackboardVersion {
+    let version = 0
+
     this.withTransaction(() => {
-      const current = this.getBlackboardState()
-      const nextVersion = (current?.version ?? 0) + 1
+      const current = this.getBlackboardRowOrThrow()
+      version = Math.max(current.next_version, current.version + 1)
+
+      this.db.prepare(`
+        update blackboard_state
+        set next_version = ?
+        where singleton_id = 1
+      `).run(version + 1)
+    })
+
+    return { version }
+  }
+
+  finalizeBlackboardPublication(input: {
+    version: number
+    latestPath: string
+  }): BlackboardState {
+    this.withTransaction(() => {
+      const current = this.getBlackboardRowOrThrow()
+
+      if (input.version <= current.version) {
+        throw new Error(
+          `Cannot finalize stale blackboard version ${input.version}; current published version is ${current.version}`
+        )
+      }
+
       const now = nowIso()
+      const nextVersion = Math.max(current.next_version, input.version + 1)
 
       this.db.prepare(`
         update blackboard_state
         set version = ?,
             latest_path = ?,
+            next_version = ?,
             updated_at = ?
         where singleton_id = 1
-      `).run(nextVersion, latestPath, now)
+      `).run(input.version, input.latestPath, nextVersion, now)
     })
 
     return this.getBlackboardStateOrThrow()
@@ -224,9 +283,7 @@ export class TaskStore {
   }
 
   getBlackboardState(): BlackboardState | null {
-    const row = this.db
-      .prepare('select version, latest_path, updated_at from blackboard_state where singleton_id = 1')
-      .get() as BlackboardRow | undefined
+    const row = this.getBlackboardRow()
 
     if (!row) {
       return null
@@ -276,16 +333,21 @@ export class TaskStore {
         singleton_id integer primary key check (singleton_id = 1),
         version integer not null,
         latest_path text,
+        next_version integer not null default 1,
         updated_at text not null
       );
     `)
 
+    this.ensureColumn('blackboard_state', 'next_version', 'integer not null default 1')
+
     const now = nowIso()
     this.db.prepare(`
-      insert into blackboard_state (singleton_id, version, latest_path, updated_at)
-      values (1, 0, null, ?)
+      insert into blackboard_state (singleton_id, version, latest_path, next_version, updated_at)
+      values (1, 0, null, 1, ?)
       on conflict(singleton_id) do nothing
     `).run(now)
+
+    this.normalizeBlackboardState()
   }
 
   private getTaskOrThrow(taskId: string): TaskRecord {
@@ -306,6 +368,55 @@ export class TaskStore {
     }
 
     return state
+  }
+
+  private getBlackboardRow(): BlackboardRow | null {
+    const row = this.db
+      .prepare('select version, latest_path, next_version, updated_at from blackboard_state where singleton_id = 1')
+      .get() as BlackboardRow | undefined
+
+    return row ?? null
+  }
+
+  private getBlackboardRowOrThrow(): BlackboardRow {
+    const row = this.getBlackboardRow()
+
+    if (!row) {
+      throw new Error('Blackboard row missing')
+    }
+
+    return row
+  }
+
+  private normalizeBlackboardState(): void {
+    const row = this.getBlackboardRow()
+
+    if (!row) {
+      return
+    }
+
+    const nextVersion = Math.max(row.next_version, row.version + 1)
+    if (nextVersion === row.next_version) {
+      return
+    }
+
+    this.db.prepare(`
+      update blackboard_state
+      set next_version = ?
+      where singleton_id = 1
+    `).run(nextVersion)
+  }
+
+  private ensureColumn(tableName: string, columnName: string, definition: string): void {
+    const columns = this.db.prepare(`pragma table_info(${tableName})`).all() as Array<{
+      name: string
+    }>
+
+    if (columns.some((column) => column.name === columnName)) {
+      return
+    }
+
+    this.db.exec(`alter table ${tableName} add column ${columnName} ${definition}`)
   }
 
   private assertCanTransition(currentStatus: TaskStatus, nextStatus: TaskStatus): void {

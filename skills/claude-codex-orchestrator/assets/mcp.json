@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "claude-codex-orchestrator": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/claude-codex-orchestrator/dist/index.js"
+      ]
+    }
+  }
+}

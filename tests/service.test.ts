@@ -1,13 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-import { resolveTaskArtifacts } from '../src/paths.js'
+import {
+  resolveBlackboardLatestPath,
+  resolveRoleRoutingConfigPath,
+  resolveSharedSkillsCurrentManifestPath,
+  resolveTaskArtifacts,
+  resolveTeamRuntimeConfigPath,
+  resolveTeamRuntimeMailboxPath,
+  resolveTeamRuntimeTaskListPath,
+} from '../src/paths.js'
+import { createAgentFacadeMetadata } from '../src/agent-facade.js'
 import { CodexOrchestratorService, type CommandResult, type ShellRunner } from '../src/service.js'
 import { TaskStore } from '../src/store.js'
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const workerEntryPath = path.join(repoRoot, 'src', 'worker-runner.ts')
 
 function createCommittedGitRepo(): string {
   const directory = mkdtempSync(path.join(tmpdir(), 'cco-service-git-'))
@@ -68,12 +81,21 @@ test('service publishes blackboard and dispatches a write task with durable arti
       shellRunner,
       idGenerator: () => 'task-500',
       sleep: async () => {},
-      workerEntryPath: '/opt/cco/dist/worker-runner.js',
+      workerEntryPath,
       tmuxStrategy: { mode: 'window' },
     })
 
-    const blackboard = await service.publishSharedContext(projectRoot, 'Shared facts:\n- keep billing untouched')
+    const blackboard = await service.publishSharedContext(
+      projectRoot,
+      [
+        'Shared facts:',
+        '- keep billing untouched',
+        '- checkout timeout only appears on CI',
+        '- inspect src/checkout/runner.ts before touching helpers',
+      ].join('\n')
+    )
     assert.equal(blackboard.version, 1)
+    assert.match(blackboard.manifestPath, /\.cco\/skills\/current\/manifest\.json$/)
 
     const dispatched = await service.dispatchTask({
       projectRoot,
@@ -87,19 +109,114 @@ test('service publishes blackboard and dispatches a write task with durable arti
     const artifacts = resolveTaskArtifacts(projectRoot, 'task-500')
     const requestText = readFileSync(artifacts.requestPath, 'utf8')
     const promptText = readFileSync(artifacts.promptPath, 'utf8')
+    const preflightText = readFileSync(artifacts.preflightPath, 'utf8')
 
     assert.equal(dispatched.task.taskId, 'task-500')
     assert.equal(dispatched.task.status, 'launching')
     assert.equal(dispatched.task.workspaceMode, 'isolated')
     assert.equal(dispatched.task.blackboardVersion, 1)
+    assert.equal(dispatched.handoff, null)
     assert.equal(dispatched.tmux.paneId, '%17')
     assert.match(requestText, /Fix flaky checkout timeout/)
+    assert.match(preflightText, /"ok": true/)
+    assert.match(preflightText, /"tmux"/)
+    assert.match(preflightText, /"acpx"/)
+    assert.match(requestText, /"sharedContext"/)
     assert.match(promptText, /Blackboard version: 1/)
+    assert.match(promptText, /Manifest: .*\.cco\/skills\/current\/manifest\.json/)
     assert.match(promptText, /keep billing untouched/)
+    assert.match(promptText, /src\/checkout\/runner\.ts/)
     assert.ok(
       calls.some((command) => command.join(' ') === `git worktree add --detach ${path.join(projectRoot, '.cco', 'worktrees', 'task-task-500')} HEAD`)
     )
     assert.ok(calls.some((command) => command[0] === 'tmux' && command[1] === 'new-window'))
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service reads shared context from the published snapshot path instead of the latest.md mirror', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+  const originalContent = [
+    'Shared facts:',
+    '- authoritative snapshot',
+    '- keep auth frozen',
+  ].join('\n')
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-550',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await service.publishSharedContext(projectRoot, originalContent)
+    writeFileSync(resolveBlackboardLatestPath(projectRoot), 'Shared facts:\n- tampered latest mirror\n')
+    writeFileSync(resolveSharedSkillsCurrentManifestPath(projectRoot), '{not valid json')
+
+    const shared = await service.getSharedContext(projectRoot)
+    assert.match(shared.state?.latestPath ?? '', /\.cco\/blackboard\/history\/0001\.md$/)
+    assert.equal(shared.content, originalContent)
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Read from authoritative shared context',
+      instructions: 'Do not trust the convenience mirror if it drifted.',
+      taskType: 'read',
+      allowSharedWriteFallback: false,
+      wait: false,
+    })
+
+    const promptText = readFileSync(resolveTaskArtifacts(projectRoot, 'task-550').promptPath, 'utf8')
+    assert.match(promptText, /authoritative snapshot/)
+    assert.doesNotMatch(promptText, /tampered latest mirror/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service fails dispatch early when preflight detects missing tmux', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner: async (command, options) => {
+        if (command[0] === 'tmux' && command[1] === '-V') {
+          return { exitCode: 1, stdout: '', stderr: 'tmux missing' }
+        }
+
+        return shellRunner(command, options)
+      },
+      idGenerator: () => 'task-510',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await assert.rejects(
+      () =>
+        service.dispatchTask({
+          projectRoot,
+          title: 'Should fail preflight',
+          instructions: 'Do not launch if core runtime dependencies are missing.',
+          taskType: 'read',
+          allowSharedWriteFallback: false,
+          wait: false,
+        }),
+      /Dispatch preflight failed: tmux/
+    )
+
+    const task = service.getTask(projectRoot, 'task-510')
+    const artifacts = resolveTaskArtifacts(projectRoot, 'task-510')
+    const preflightText = readFileSync(artifacts.preflightPath, 'utf8')
+
+    assert.equal(task?.status, 'failed')
+    assert.match(preflightText, /"ok": false/)
+    assert.match(preflightText, /tmux missing/)
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }
@@ -120,7 +237,7 @@ test('service reconciles a lost tmux worker into a failed task', async () => {
       },
       idGenerator: () => 'task-600',
       sleep: async () => {},
-      workerEntryPath: '/opt/cco/dist/worker-runner.js',
+      workerEntryPath,
       tmuxStrategy: { mode: 'window' },
     })
 
@@ -157,7 +274,7 @@ test('service dispatches write tasks from unborn git repos via isolated snapshot
       shellRunner,
       idGenerator: () => 'task-700',
       sleep: async () => {},
-      workerEntryPath: '/opt/cco/dist/worker-runner.js',
+      workerEntryPath,
       tmuxStrategy: { mode: 'window' },
     })
 
@@ -195,6 +312,175 @@ test('service dispatches write tasks from unborn git repos via isolated snapshot
           `git -C ${snapshotPath} add -A`
       )
     )
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service persists project role routing preferences under .claude', async () => {
+  const projectRoot = createCommittedGitRepo()
+
+  try {
+    const service = new CodexOrchestratorService({
+      idGenerator: () => 'unused',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    const initial = service.getRoleRouting(projectRoot)
+    assert.equal(initial.defaultTeamName, 'default')
+
+    const updated = service.upsertRoleRouting(projectRoot, 'review', 'codex')
+    assert.equal(updated.roles.review?.executor, 'codex')
+
+    const reloaded = service.getRoleRouting(projectRoot)
+    assert.equal(reloaded.roles.review?.executor, 'codex')
+    assert.match(readFileSync(resolveRoleRoutingConfigPath(projectRoot), 'utf8'), /"review"/)
+    assert.match(readFileSync(resolveRoleRoutingConfigPath(projectRoot), 'utf8'), /"codex"/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service records team runtime artifacts for codex teammate launches', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-team-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'split', splitTargetPane: '%1', splitDirection: 'right' },
+    })
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Review checkout patch',
+      instructions: 'Review the current patch for correctness only.',
+      taskType: 'read',
+      allowSharedWriteFallback: false,
+      wait: false,
+      agentFacade: {
+        schemaVersion: 1,
+        kind: 'cco-native-agent-request',
+        agentId: 'agent-team-1',
+        agentType: 'reviewer',
+        description: 'Review checkout patch',
+        prompt: 'Review the current patch for correctness only.',
+        runInBackground: true,
+        model: null,
+        cwd: projectRoot,
+        taskType: 'read',
+        name: 'checkout-reviewer',
+        teamName: 'checkout',
+        roleKey: 'review',
+        executor: 'codex',
+        teamGoal: 'Stabilize checkout with a mixed Claude and Codex team.',
+        roleBrief: 'Review correctness, regressions, and tests only.',
+        color: 'cyan',
+        isSplitpane: false,
+        teamContext: {
+          teamConfigPath: null,
+          taskListPath: null,
+          mailboxPath: null,
+        },
+      },
+    })
+
+    const configText = readFileSync(resolveTeamRuntimeConfigPath(projectRoot, 'checkout'), 'utf8')
+    const taskListText = readFileSync(resolveTeamRuntimeTaskListPath(projectRoot, 'checkout'), 'utf8')
+    const mailboxText = readFileSync(resolveTeamRuntimeMailboxPath(projectRoot, 'checkout'), 'utf8')
+    const requestText = readFileSync(resolveTaskArtifacts(projectRoot, 'task-team-1').requestPath, 'utf8')
+    const config = JSON.parse(configText)
+
+    assert.match(configText, /"checkout-reviewer"/)
+    assert.match(configText, /"review"/)
+    assert.match(configText, /"codex"/)
+    assert.match(configText, /"%17"/)
+    assert.equal(config.members[0].sourceKind, 'direct')
+    assert.equal(config.members[0].parentAgentId, null)
+    assert.equal(config.members[0].rootAgentId, 'agent-team-1')
+    assert.equal(config.members[0].depth, 0)
+    assert.equal(config.members[0].contextBudget, 'minimal')
+    assert.match(taskListText, /"task-team-1"/)
+    assert.match(taskListText, /"checkout-reviewer"/)
+    assert.match(mailboxText, /member_launched/)
+    assert.match(mailboxText, /checkout-reviewer/)
+    assert.match(requestText, /"teamContext"/)
+    assert.match(requestText, /"team_name": "checkout"/)
+    assert.match(requestText, /"isSplitpane": true/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service preserves job_worker dispatch metadata and skips interactive team runtime artifacts', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-job-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    const metadata = createAgentFacadeMetadata({
+      agentId: 'agent-job-1',
+      agentType: 'batch-worker',
+      description: 'Apply one narrow fix only.',
+      prompt: 'Apply one narrow fix only and return a compact result.',
+      runInBackground: true,
+      model: null,
+      cwd: projectRoot,
+      taskType: 'write',
+      name: 'checkout-batch-worker',
+      teamName: 'checkout',
+      roleKey: 'implement',
+      executor: 'codex',
+      lineage: {
+        parentAgentId: 'agent-parent',
+        rootAgentId: 'agent-root',
+        depth: 2,
+        sourceKind: 'job_worker',
+        roleName: 'implement',
+      },
+      collaborationContract: {
+        sourceKind: 'job_worker',
+        contextBudget: 'minimal',
+      },
+    })
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Apply one narrow fix',
+      instructions: 'Apply one narrow fix only and return a compact result.',
+      taskType: 'write',
+      allowSharedWriteFallback: false,
+      wait: false,
+      agentFacade: metadata,
+    })
+
+    const artifacts = resolveTaskArtifacts(projectRoot, 'task-job-1')
+    const request = JSON.parse(readFileSync(artifacts.requestPath, 'utf8'))
+    const promptText = readFileSync(artifacts.promptPath, 'utf8')
+
+    assert.equal(request.agentFacade.lineage.sourceKind, 'job_worker')
+    assert.equal(request.agentFacade.collaborationContract.sourceKind, 'job_worker')
+    assert.equal(request.agentFacade.collaborationContract.contextBudget, 'minimal')
+    assert.equal(request.agentFacade.teamContext, null)
+    assert.equal(request.teamContext, null)
+    assert.match(promptText, /Delegation profile: job_worker/)
+    assert.match(promptText, /Team metadata is intentionally suppressed for job workers\./)
+    assert.doesNotMatch(promptText, /Collaboration contract:/)
+    assert.equal(existsSync(resolveTeamRuntimeConfigPath(projectRoot, 'checkout')), false)
+    assert.equal(existsSync(resolveTeamRuntimeTaskListPath(projectRoot, 'checkout')), false)
+    assert.equal(existsSync(resolveTeamRuntimeMailboxPath(projectRoot, 'checkout')), false)
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }

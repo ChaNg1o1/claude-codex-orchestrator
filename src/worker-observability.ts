@@ -1,0 +1,669 @@
+import { appendFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+
+import { appendAgentTaskNotificationEvent, appendAgentTaskProgressEvent } from './agent-facade.js'
+import type { AgentFacadeMetadata, CodexTaskType, TaskArtifacts, WorkspaceMode } from './types.js'
+
+export type WorkerPhase =
+  | 'boot'
+  | 'ensure_session'
+  | 'dispatch_prompt'
+  | 'running'
+  | 'running_tool'
+  | 'awaiting_permission'
+  | 'completed'
+  | 'failed'
+
+export interface WorkerStatusSnapshot {
+  taskId: string
+  title: string
+  taskType: CodexTaskType
+  workspaceMode: WorkspaceMode
+  workspacePath: string
+  teamName: string | null
+  memberName: string | null
+  roleKey: string | null
+  executor: string | null
+  isSplitpane: boolean
+  phase: WorkerPhase
+  status: 'running' | 'succeeded' | 'failed' | 'cancelled'
+  sessionName: string
+  sessionId: string | null
+  model: string | null
+  approvalMode: string | null
+  tokensUsed: number | null
+  tokensBudget: number | null
+  activeTool: {
+    toolCallId: string
+    kind: string
+    title: string
+    processId: string | null
+  } | null
+  lastActivity: string
+  recentActivity: string[]
+  startedAt: string
+  finishedAt: string | null
+  updatedAt: string
+}
+
+export interface WorkerEventObserverInput {
+  taskId: string
+  title: string
+  taskType: CodexTaskType
+  workspaceMode: WorkspaceMode
+  workspacePath: string
+  sessionName: string
+  artifacts: TaskArtifacts
+  nativeAgent?: AgentFacadeMetadata | null | undefined
+  now?: () => Date
+  writeStdout?: (text: string) => void
+}
+
+interface ToolState {
+  toolCallId: string
+  kind: string
+  title: string
+  processId: string | null
+}
+
+export interface WorkerCompletionPayload {
+  status: 'succeeded' | 'failed' | 'cancelled'
+  summary: string
+  errorMessage?: string | undefined
+}
+
+export class WorkerEventObserver {
+  private readonly taskId: string
+  private readonly title: string
+  private readonly taskType: CodexTaskType
+  private readonly workspaceMode: WorkspaceMode
+  private readonly workspacePath: string
+  private readonly sessionName: string
+  private readonly artifacts: TaskArtifacts
+  private readonly nativeAgent: AgentFacadeMetadata | null
+  private readonly now: () => Date
+  private readonly writeStdout: (text: string) => void
+
+  private lineBuffer = ''
+  private messageBuffer = ''
+  private thoughtBuffer = ''
+  private readonly toolStateById = new Map<string, ToolState>()
+  private readonly status: WorkerStatusSnapshot
+
+  constructor(input: WorkerEventObserverInput) {
+    this.taskId = input.taskId
+    this.title = input.title
+    this.taskType = input.taskType
+    this.workspaceMode = input.workspaceMode
+    this.workspacePath = input.workspacePath
+    this.sessionName = input.sessionName
+    this.artifacts = input.artifacts
+    this.nativeAgent = input.nativeAgent ?? null
+    this.now = input.now ?? (() => new Date())
+    this.writeStdout = input.writeStdout ?? ((text) => process.stdout.write(text))
+
+    mkdirSync(this.artifacts.taskDir, { recursive: true })
+
+    const startedAt = this.now().toISOString()
+
+    this.status = {
+      taskId: this.taskId,
+      title: this.title,
+      taskType: this.taskType,
+      workspaceMode: this.workspaceMode,
+      workspacePath: this.workspacePath,
+      teamName: this.nativeAgent?.teamName ?? null,
+      memberName: this.nativeAgent?.name ?? null,
+      roleKey: this.nativeAgent?.roleKey ?? null,
+      executor: this.nativeAgent?.executor ?? null,
+      isSplitpane: this.nativeAgent?.isSplitpane ?? false,
+      phase: 'boot',
+      status: 'running',
+      sessionName: this.sessionName,
+      sessionId: null,
+      model: null,
+      approvalMode: null,
+      tokensUsed: null,
+      tokensBudget: null,
+      activeTool: null,
+      lastActivity: 'Worker bootstrapped.',
+      recentActivity: ['Worker bootstrapped.'],
+      startedAt,
+      finishedAt: null,
+      updatedAt: startedAt,
+    }
+  }
+
+  start(): void {
+    const header = [
+      '=== Codex Worker ===',
+      `Task: ${this.taskId}`,
+      `Title: ${this.title}`,
+      `Mode: ${this.workspaceMode} | Type: ${this.taskType}`,
+      `Workspace: ${this.workspacePath}`,
+      ...(this.nativeAgent?.teamName ? [`Team: ${this.nativeAgent.teamName}`] : []),
+      ...(this.nativeAgent?.name ? [`Teammate: ${this.nativeAgent.name}`] : []),
+      ...(this.nativeAgent?.roleKey ? [`Role: ${this.nativeAgent.roleKey}`] : []),
+      ...(this.nativeAgent?.executor ? [`Executor: ${this.nativeAgent.executor}`] : []),
+      ...(this.nativeAgent?.teamGoal ? [`Team goal: ${this.nativeAgent.teamGoal}`] : []),
+      ...(this.nativeAgent?.roleBrief ? [`Role brief: ${this.nativeAgent.roleBrief}`] : []),
+      ...(this.nativeAgent ? [`Split pane: ${this.nativeAgent.isSplitpane ? 'yes' : 'no'}`] : []),
+      `Session: ${this.sessionName}`,
+      `Raw events: ${this.artifacts.progressPath}`,
+      `Pane log: ${this.artifacts.paneLogPath}`,
+      `Status snapshot: ${this.artifacts.statusPath}`,
+      `Results: ${this.artifacts.resultPath} | ${this.artifacts.handoffPath} | ${this.artifacts.summaryPath}`,
+      '----------------------------------------',
+      '',
+    ].join('\n')
+
+    writeFileSync(this.artifacts.paneLogPath, header, 'utf8')
+    this.writeStdout(header)
+    this.writeStatus()
+  }
+
+  notePhase(phase: Exclude<WorkerPhase, 'completed' | 'failed'>, detail: string): void {
+    this.flushPending()
+    this.status.phase = phase
+    this.emit(`phase=${phase} | ${detail}`, {
+      phase,
+      lastActivity: detail,
+    })
+  }
+
+  handleStdout(text: string): void {
+    appendFileSync(this.artifacts.progressPath, text)
+
+    this.lineBuffer += text
+
+    while (true) {
+      const newlineIndex = this.lineBuffer.indexOf('\n')
+      if (newlineIndex === -1) {
+        break
+      }
+
+      const line = this.lineBuffer.slice(0, newlineIndex).replace(/\r$/, '')
+      this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1)
+      this.processLine(line)
+    }
+  }
+
+  handleStderr(text: string): void {
+    for (const line of text.split(/\r?\n/)) {
+      const normalized = normalizeInline(line)
+      if (!normalized) {
+        continue
+      }
+      this.flushPending()
+      this.emit(`stderr | ${normalized}`, {
+        lastActivity: normalized,
+      })
+    }
+  }
+
+  flushPending(): void {
+    if (this.lineBuffer.trim()) {
+      const leftover = this.lineBuffer.replace(/\r$/, '')
+      this.lineBuffer = ''
+      this.processLine(leftover)
+    }
+
+    this.flushChunkBuffer('message')
+    this.flushChunkBuffer('thinking')
+  }
+
+  complete(input: WorkerCompletionPayload): void {
+    this.flushPending()
+
+    const finalPhase = input.status === 'succeeded' ? 'completed' : 'failed'
+    this.status.phase = finalPhase
+    this.status.status = input.status
+    this.status.finishedAt = this.now().toISOString()
+    this.status.activeTool = null
+
+    this.emit(`done | ${input.status} | ${normalizeInline(input.summary)}`, {
+      phase: finalPhase,
+      status: input.status,
+      lastActivity: normalizeInline(input.summary),
+    })
+
+    if (input.errorMessage) {
+      this.emit(`error | ${normalizeInline(input.errorMessage)}`, {
+        phase: finalPhase,
+        status: input.status,
+        lastActivity: normalizeInline(input.errorMessage),
+      })
+    }
+
+    if (this.nativeAgent) {
+      appendAgentTaskNotificationEvent({
+        artifacts: this.artifacts,
+        task: {
+          taskId: this.taskId,
+          title: this.title,
+          taskType: this.taskType,
+          acpxSessionName: this.sessionName,
+          tmuxSession: null,
+          tmuxWindow: null,
+          tmuxPane: null,
+        },
+        metadata: this.nativeAgent,
+        notification: {
+          status: input.status === 'succeeded' ? 'completed' : input.status === 'cancelled' ? 'cancelled' : 'failed',
+          summary: input.summary,
+          outputFile: this.artifacts.handoffPath,
+          usage: {
+            total_tokens: this.status.tokensUsed,
+            tool_uses: null,
+            duration_ms:
+              this.status.finishedAt && this.status.startedAt
+                ? new Date(this.status.finishedAt).getTime() - new Date(this.status.startedAt).getTime()
+                : null,
+          },
+        },
+      })
+    }
+  }
+
+  private processLine(line: string): void {
+    const normalizedLine = line.trim()
+    if (!normalizedLine) {
+      return
+    }
+
+    const createdMatch = normalizedLine.match(/^([^\t]+)\t\(created\)$/)
+    if (createdMatch) {
+      const sessionId = createdMatch[1] ?? null
+      this.status.sessionId = sessionId
+      this.emit(`session created | id=${sessionId}`, {
+        lastActivity: `Session created: ${sessionId}`,
+      })
+      return
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(normalizedLine)
+    } catch {
+      this.flushPending()
+      this.emit(`raw | ${truncateInline(normalizedLine, 140)}`, {
+        lastActivity: truncateInline(normalizedLine, 140),
+      })
+      return
+    }
+
+    const payload = parsed as Record<string, unknown>
+    const method = typeof payload.method === 'string' ? payload.method : null
+    const result = isRecord(payload.result) ? payload.result : null
+
+    if (method === 'session/update') {
+      this.handleSessionUpdate(payload)
+      return
+    }
+
+    if (method === 'session/request_permission') {
+      this.flushPending()
+      const params = isRecord(payload.params) ? payload.params : null
+      const toolCall = params && isRecord(params.toolCall) ? params.toolCall : null
+      const title =
+        (toolCall && typeof toolCall.title === 'string' && toolCall.title) ||
+        (toolCall && typeof toolCall.reason === 'string' && toolCall.reason) ||
+        'permission required'
+      this.status.phase = 'awaiting_permission'
+      this.emit(`permission pending | ${truncateInline(title, 160)}`, {
+        phase: 'awaiting_permission',
+        lastActivity: truncateInline(title, 160),
+      })
+      return
+    }
+
+    if (result) {
+      if (typeof result.protocolVersion === 'number' && isRecord(result.agentInfo)) {
+        const agentInfo = result.agentInfo
+        const name = typeof agentInfo.name === 'string' ? agentInfo.name : 'codex-acp'
+        const version = typeof agentInfo.version === 'string' ? agentInfo.version : 'unknown'
+        this.emit(`acp ready | ${name} ${version} | protocol=${result.protocolVersion}`, {
+          lastActivity: `${name} ready`,
+        })
+        return
+      }
+
+      if (typeof result.sessionId === 'string') {
+        const model = isRecord(result.models) && typeof result.models.currentModelId === 'string'
+          ? result.models.currentModelId
+          : null
+        const approvalMode = isRecord(result.modes) && typeof result.modes.currentModeId === 'string'
+          ? result.modes.currentModeId
+          : null
+
+        this.status.sessionId = result.sessionId
+        this.status.model = model
+        this.status.approvalMode = approvalMode
+        this.status.phase = 'running'
+
+        const details = [
+          `id=${result.sessionId}`,
+          approvalMode ? `mode=${approvalMode}` : null,
+          model ? `model=${model}` : null,
+        ].filter(Boolean)
+
+        this.emit(`session ready | ${details.join(' | ')}`, {
+          phase: 'running',
+          lastActivity: `Session ready: ${result.sessionId}`,
+        })
+        return
+      }
+    }
+
+    if (method === 'initialize') {
+      this.emit('initializing codex-acp', {
+        lastActivity: 'Initializing codex-acp',
+      })
+      return
+    }
+
+    if (method === 'session/new') {
+      this.emit('creating codex session', {
+        lastActivity: 'Creating codex session',
+      })
+      return
+    }
+
+    if (method === 'session/prompt') {
+      this.emit('prompt submitted to codex', {
+        lastActivity: 'Prompt submitted to codex',
+      })
+      return
+    }
+
+    if (typeof payload.type === 'string' && payload.type === 'session_ensured') {
+      this.emit('acpx session ensured', {
+        lastActivity: 'acpx session ensured',
+      })
+      return
+    }
+  }
+
+  private handleSessionUpdate(payload: Record<string, unknown>): void {
+    const params = isRecord(payload.params) ? payload.params : null
+    const update = params && isRecord(params.update) ? params.update : null
+    if (!update) {
+      return
+    }
+
+    const sessionUpdate = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : null
+    if (!sessionUpdate) {
+      return
+    }
+
+    if (sessionUpdate !== 'agent_message_chunk' && sessionUpdate !== 'agent_thought_chunk') {
+      this.flushPending()
+    }
+
+    switch (sessionUpdate) {
+      case 'usage_update': {
+        const used = typeof update.used === 'number' ? update.used : null
+        const size = typeof update.size === 'number' ? update.size : null
+        this.status.tokensUsed = used
+        this.status.tokensBudget = size
+        if (used !== null && size !== null) {
+          this.emit(`usage | ${used}/${size}`, {
+            lastActivity: `Usage ${used}/${size}`,
+          })
+        }
+        return
+      }
+
+      case 'tool_call': {
+        const toolState = extractToolState(update)
+        if (!toolState) {
+          return
+        }
+        this.toolStateById.set(toolState.toolCallId, toolState)
+        this.status.phase = 'running_tool'
+        this.status.activeTool = {
+          toolCallId: toolState.toolCallId,
+          kind: toolState.kind,
+          title: toolState.title,
+          processId: toolState.processId,
+        }
+        this.emit(`tool start | ${formatToolState(toolState)}`, {
+          phase: 'running_tool',
+          lastActivity: `${toolState.kind} started: ${toolState.title}`,
+        })
+        return
+      }
+
+      case 'tool_call_update': {
+        const toolCallId =
+          typeof update.toolCallId === 'string' ? update.toolCallId : null
+        const toolState = toolCallId ? this.toolStateById.get(toolCallId) ?? null : null
+        if (!toolState) {
+          return
+        }
+
+        const rawOutput = isRecord(update.rawOutput) ? update.rawOutput : null
+        const exitCode = rawOutput && typeof rawOutput.exit_code === 'number' ? rawOutput.exit_code : null
+        const duration = rawOutput && isRecord(rawOutput.duration)
+          ? formatDurationMs(rawOutput.duration)
+          : null
+
+        this.toolStateById.delete(toolState.toolCallId)
+        this.status.phase = 'running'
+        this.status.activeTool = null
+
+        const parts = [
+          toolState.kind,
+          toolState.processId ? `pid=${toolState.processId}` : null,
+          exitCode !== null ? `exit=${exitCode}` : null,
+          duration,
+          toolState.title,
+        ].filter(Boolean)
+
+        this.emit(`tool done | ${parts.join(' | ')}`, {
+          phase: 'running',
+          lastActivity: `${toolState.kind} completed: ${toolState.title}`,
+        })
+        return
+      }
+
+      case 'agent_message_chunk': {
+        this.appendChunkBuffer('message', readChunkText(update))
+        return
+      }
+
+      case 'agent_thought_chunk': {
+        this.appendChunkBuffer('thinking', readChunkText(update))
+        return
+      }
+
+      default:
+        return
+    }
+  }
+
+  private appendChunkBuffer(kind: 'message' | 'thinking', text: string): void {
+    if (!text) {
+      return
+    }
+
+    if (kind === 'message') {
+      this.messageBuffer += text
+      if (shouldFlushChunk(this.messageBuffer)) {
+        this.flushChunkBuffer('message')
+      }
+      return
+    }
+
+    this.thoughtBuffer += text
+    if (shouldFlushChunk(this.thoughtBuffer)) {
+      this.flushChunkBuffer('thinking')
+    }
+  }
+
+  private flushChunkBuffer(kind: 'message' | 'thinking'): void {
+    const buffer = kind === 'message' ? this.messageBuffer : this.thoughtBuffer
+    const normalized = normalizeInline(buffer)
+    if (!normalized) {
+      if (kind === 'message') {
+        this.messageBuffer = ''
+      } else {
+        this.thoughtBuffer = ''
+      }
+      return
+    }
+
+    if (kind === 'message') {
+      this.messageBuffer = ''
+    } else {
+      this.thoughtBuffer = ''
+    }
+
+    this.emit(`${kind} | ${truncateInline(normalized, 180)}`, {
+      lastActivity: normalized,
+    })
+  }
+
+  private emit(line: string, patch: Partial<WorkerStatusSnapshot> = {}): void {
+    const timestamp = formatTime(this.now())
+    const rendered = `[${timestamp}] ${line}\n`
+
+    appendFileSync(this.artifacts.paneLogPath, rendered)
+    this.writeStdout(rendered)
+
+    const recentActivity = [
+      ...this.status.recentActivity,
+      line,
+    ].slice(-8)
+
+    this.status.phase = patch.phase ?? this.status.phase
+    this.status.status = patch.status ?? this.status.status
+    this.status.lastActivity = patch.lastActivity ?? line
+    this.status.recentActivity = patch.recentActivity ?? recentActivity
+    this.status.updatedAt = this.now().toISOString()
+    this.writeStatus()
+
+    if (this.nativeAgent) {
+      appendAgentTaskProgressEvent({
+        artifacts: this.artifacts,
+        task: {
+          taskId: this.taskId,
+          title: this.title,
+          taskType: this.taskType,
+          acpxSessionName: this.sessionName,
+          tmuxSession: null,
+          tmuxWindow: null,
+          tmuxPane: null,
+        },
+        metadata: this.nativeAgent,
+        snapshot: {
+          status: this.status.status === 'running' ? 'running' : this.status.status === 'cancelled' ? 'cancelled' : this.status.status === 'succeeded' ? 'succeeded' : 'failed',
+          summary: this.status.lastActivity,
+          usage: {
+            total_tokens: this.status.tokensUsed,
+            tool_uses: null,
+            duration_ms: null,
+          },
+          recentActivity: this.status.recentActivity,
+        },
+      })
+    }
+  }
+
+  private writeStatus(): void {
+    atomicWrite(this.artifacts.statusPath, `${JSON.stringify(this.status, null, 2)}\n`)
+  }
+}
+
+function extractToolState(update: Record<string, unknown>): ToolState | null {
+  const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : null
+  if (!toolCallId) {
+    return null
+  }
+
+  const rawInput = isRecord(update.rawInput) ? update.rawInput : null
+  const title =
+    (typeof update.title === 'string' && update.title) ||
+    extractToolTitleFromLocation(update) ||
+    toolCallId
+
+  return {
+    toolCallId,
+    kind: typeof update.kind === 'string' ? update.kind : 'tool',
+    title: truncateInline(title, 140),
+    processId: rawInput && typeof rawInput.process_id === 'string' ? rawInput.process_id : null,
+  }
+}
+
+function extractToolTitleFromLocation(update: Record<string, unknown>): string | null {
+  const locations = Array.isArray(update.locations) ? update.locations : null
+  const location = locations?.[0]
+  if (!isRecord(location) || typeof location.path !== 'string') {
+    return null
+  }
+  return path.basename(location.path)
+}
+
+function formatToolState(toolState: ToolState): string {
+  return [
+    toolState.kind,
+    toolState.processId ? `pid=${toolState.processId}` : null,
+    toolState.title,
+  ]
+    .filter(Boolean)
+    .join(' | ')
+}
+
+function readChunkText(update: Record<string, unknown>): string {
+  const content = isRecord(update.content) ? update.content : null
+  return content && typeof content.text === 'string' ? content.text : ''
+}
+
+function shouldFlushChunk(buffer: string): boolean {
+  const normalized = normalizeInline(buffer)
+  if (!normalized) {
+    return false
+  }
+
+  return (
+    buffer.includes('\n') ||
+    /[.!?。！？:]$/.test(normalized) ||
+    normalized.length >= 120
+  )
+}
+
+function formatDurationMs(duration: Record<string, unknown>): string | null {
+  const secs = typeof duration.secs === 'number' ? duration.secs : 0
+  const nanos = typeof duration.nanos === 'number' ? duration.nanos : 0
+  const milliseconds = Math.round((secs * 1_000) + (nanos / 1_000_000))
+  return milliseconds > 0 ? `${milliseconds}ms` : null
+}
+
+function formatTime(date: Date): string {
+  return date.toISOString().slice(11, 19)
+}
+
+function normalizeInline(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function truncateInline(text: string, maxLength: number): string {
+  const normalized = normalizeInline(text)
+  if (normalized.length <= maxLength) {
+    return normalized
+  }
+
+  return `${normalized.slice(0, Math.max(0, maxLength - 3))}...`
+}
+
+function atomicWrite(targetPath: string, content: string): void {
+  mkdirSync(path.dirname(targetPath), { recursive: true })
+  const tempPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`
+  writeFileSync(tempPath, content, 'utf8')
+  renameSync(tempPath, targetPath)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}

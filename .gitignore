@@ -4,3 +4,6 @@ dist/
 *.log
 tmp/
 coverage/
+.cco/
+# CocoIndex Code (ccc)
+/.cocoindex_code/
