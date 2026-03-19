@@ -60,7 +60,7 @@ import type {
   TaskHandoffArtifact,
   TaskRecord,
 } from './types.js'
-import { planWorkspace } from './workspace.js'
+import { planWorkspace, prepareWorkspace, WorktreePrepareConflictError } from './workspace.js'
 import { buildWorkerRunnerShellCommand } from './worker-runner.js'
 
 export interface CommandResult {
@@ -79,7 +79,6 @@ export interface DispatchTaskInput {
   title: string
   instructions: string
   taskType: 'read' | 'write' | 'hybrid'
-  allowSharedWriteFallback: boolean
   wait: boolean
   agentFacade?: AgentFacadeMetadata | undefined
   timeoutMs?: number | undefined
@@ -241,7 +240,7 @@ export class CodexOrchestratorService {
 
     const store = new TaskStore(resolveStateDbPath(input.projectRoot))
     let taskId: string | null = null
-    let effectiveAgentFacade: AgentFacadeMetadata | null = input.agentFacade ?? null
+    let effectiveAgentFacade: AgentFacadeMetadata | null = null
     let isSplitpane = false
 
     try {
@@ -262,7 +261,6 @@ export class CodexOrchestratorService {
         projectRoot: input.projectRoot,
         taskId,
         taskType: input.taskType,
-        allowSharedWriteFallback: input.allowSharedWriteFallback,
       })
       const artifacts = resolveTaskArtifacts(input.projectRoot, taskId)
 
@@ -323,12 +321,16 @@ export class CodexOrchestratorService {
         projectRoot: input.projectRoot,
         metadata: input.agentFacade ?? null,
         isSplitpane,
+        taskId,
+        title: input.title,
+        instructions: input.instructions,
+        taskType: input.taskType,
       })
 
       const requestPayload = {
         ...task,
         artifacts,
-        ...(effectiveAgentFacade ? buildAgentFacadeRequestPayload(effectiveAgentFacade) : {}),
+        ...buildAgentFacadeRequestPayload(effectiveAgentFacade),
         sharedContext: sharedContextManifest
           ? {
               manifestPath: sharedContextManifestPath,
@@ -355,30 +357,28 @@ export class CodexOrchestratorService {
       atomicWrite(artifacts.requestPath, `${JSON.stringify(requestPayload, null, 2)}\n`)
       atomicWrite(artifacts.promptPath, prompt)
 
-      if (effectiveAgentFacade) {
-        appendAgentTaskStartedEvent({
-          artifacts,
-          task,
-          metadata: effectiveAgentFacade,
-        })
-        appendAgentTaskProgressEvent({
-          artifacts,
-          task,
-          metadata: effectiveAgentFacade,
-          snapshot: {
-            status: 'launching',
-            summary: 'Task registered and dispatch preflight is starting.',
-            recentActivity: ['Task registered and dispatch preflight is starting.'],
-          },
-        })
-      }
+      appendAgentTaskStartedEvent({
+        artifacts,
+        task,
+        metadata: effectiveAgentFacade,
+      })
+      appendAgentTaskProgressEvent({
+        artifacts,
+        task,
+        metadata: effectiveAgentFacade,
+        snapshot: {
+          status: 'launching',
+          summary: 'Task registered and dispatch preflight is starting.',
+          recentActivity: ['Task registered and dispatch preflight is starting.'],
+        },
+      })
 
-      for (const command of workspacePlan.prepareCommands) {
-        const result = await this.shellRunner(command, { cwd: input.projectRoot })
-        if (result.exitCode !== 0) {
-          throw new Error(`Workspace preparation failed: ${result.stderr || result.stdout}`)
-          }
-      }
+      await prepareWorkspace({
+        projectRoot: input.projectRoot,
+        workspacePlan,
+        shellRunner: this.shellRunner,
+        sleep: this.sleep,
+      })
 
       if (tmuxPlan.ensureSessionCommand) {
         await this.ensureTmuxSession(tmuxPlan.sessionName)
@@ -407,40 +407,38 @@ export class CodexOrchestratorService {
         tmuxPane: pane.paneId,
       })
 
-      if (effectiveAgentFacade) {
-        if (!isJobWorkerMetadata(effectiveAgentFacade)) {
-          recordTeamMemberLaunch({
-            projectRoot: input.projectRoot,
-            metadata: effectiveAgentFacade,
-            task: updatedTask,
-            tmux: {
-              sessionName: pane.sessionName,
-              windowName: pane.windowName,
-              paneId: pane.paneId,
-            },
-            handoffPath: artifacts.handoffPath,
-          })
-        }
-        appendAgentTaskProgressEvent({
-          artifacts,
-          task: updatedTask,
+      if (!isJobWorkerMetadata(effectiveAgentFacade)) {
+        recordTeamMemberLaunch({
+          projectRoot: input.projectRoot,
           metadata: effectiveAgentFacade,
-          snapshot: {
-            status: input.wait ? 'running' : 'launching',
-            summary: input.wait
-              ? 'Worker launched and the caller is waiting for completion.'
-              : 'Worker launched in the background.',
-            tmuxSessionName: pane.sessionName,
-            tmuxWindowName: pane.windowName,
-            tmuxPaneId: pane.paneId,
-            recentActivity: [
-              input.wait
-                ? 'Worker launched and the caller is waiting for completion.'
-                : 'Worker launched in the background.',
-            ],
+          task: updatedTask,
+          tmux: {
+            sessionName: pane.sessionName,
+            windowName: pane.windowName,
+            paneId: pane.paneId,
           },
+          handoffPath: artifacts.handoffPath,
         })
       }
+      appendAgentTaskProgressEvent({
+        artifacts,
+        task: updatedTask,
+        metadata: effectiveAgentFacade,
+        snapshot: {
+          status: input.wait ? 'running' : 'launching',
+          summary: input.wait
+            ? 'Worker launched and the caller is waiting for completion.'
+            : 'Worker launched in the background.',
+          tmuxSessionName: pane.sessionName,
+          tmuxWindowName: pane.windowName,
+          tmuxPaneId: pane.paneId,
+          recentActivity: [
+            input.wait
+              ? 'Worker launched and the caller is waiting for completion.'
+              : 'Worker launched in the background.',
+          ],
+        },
+      })
 
       if (input.wait) {
         const waitedTask = await this.waitForTask(input.projectRoot, taskId, input.timeoutMs ?? 30_000)
@@ -470,7 +468,9 @@ export class CodexOrchestratorService {
         handoff: null,
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = error instanceof WorktreePrepareConflictError
+        ? `${error.code}: ${error.message}${error.stderr ? `\n${error.stderr}` : ''}`
+        : error instanceof Error ? error.message : String(error)
 
       if (taskId) {
         const task = store.getTask(taskId)
@@ -1064,10 +1064,28 @@ function materializeAgentFacade(input: {
   projectRoot: string
   metadata: AgentFacadeMetadata | null
   isSplitpane: boolean
-}): AgentFacadeMetadata | null {
+  taskId: string
+  title: string
+  instructions: string
+  taskType: 'read' | 'write' | 'hybrid'
+}): AgentFacadeMetadata {
   const metadata = input.metadata
   if (!metadata) {
-    return null
+    return createAgentFacadeMetadata({
+      agentId: input.taskId,
+      agentType: null,
+      prompt: input.instructions,
+      description: input.title,
+      runInBackground: true,
+      model: null,
+      cwd: input.projectRoot,
+      taskType: input.taskType,
+      executor: 'codex',
+      isSplitpane: input.isSplitpane,
+      lineage: {
+        sourceKind: 'direct',
+      },
+    })
   }
 
   const routingConfig =

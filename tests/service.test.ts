@@ -102,7 +102,6 @@ test('service publishes blackboard and dispatches a write task with durable arti
       title: 'Fix flaky checkout timeout',
       instructions: 'Investigate the checkout test and implement a safe fix.',
       taskType: 'write',
-      allowSharedWriteFallback: false,
       wait: false,
     })
 
@@ -117,6 +116,9 @@ test('service publishes blackboard and dispatches a write task with durable arti
     assert.equal(dispatched.task.blackboardVersion, 1)
     assert.equal(dispatched.handoff, null)
     assert.equal(dispatched.tmux.paneId, '%17')
+    assert.match(dispatched.task.tmuxSession ?? '', /^cco-[a-f0-9]{10}$/)
+    assert.match(dispatched.task.tmuxWindow ?? '', /^task-500-fix-flaky-check/)
+    assert.equal(dispatched.task.tmuxPane, '%17')
     assert.match(requestText, /Fix flaky checkout timeout/)
     assert.match(preflightText, /"ok": true/)
     assert.match(preflightText, /"tmux"/)
@@ -166,7 +168,6 @@ test('service reads shared context from the published snapshot path instead of t
       title: 'Read from authoritative shared context',
       instructions: 'Do not trust the convenience mirror if it drifted.',
       taskType: 'read',
-      allowSharedWriteFallback: false,
       wait: false,
     })
 
@@ -204,7 +205,6 @@ test('service fails dispatch early when preflight detects missing tmux', async (
           title: 'Should fail preflight',
           instructions: 'Do not launch if core runtime dependencies are missing.',
           taskType: 'read',
-          allowSharedWriteFallback: false,
           wait: false,
         }),
       /Dispatch preflight failed: tmux/
@@ -246,7 +246,6 @@ test('service reconciles a lost tmux worker into a failed task', async () => {
       title: 'Investigate worker loss',
       instructions: 'This task will be reconciled after simulated worker loss.',
       taskType: 'read',
-      allowSharedWriteFallback: false,
       wait: false,
     })
 
@@ -283,7 +282,6 @@ test('service dispatches write tasks from unborn git repos via isolated snapshot
       title: 'Bootstrap snapshot write task',
       instructions: 'Make a safe change from an unborn git repository baseline.',
       taskType: 'write',
-      allowSharedWriteFallback: false,
       wait: false,
     })
 
@@ -312,6 +310,99 @@ test('service dispatches write tasks from unborn git repos via isolated snapshot
           `git -C ${snapshotPath} add -A`
       )
     )
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service returns a structured worktree_prepare_conflict error after short retries', async () => {
+  const projectRoot = createCommittedGitRepo()
+  let worktreeAttempts = 0
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner: async (command, options) => {
+        if (command[0] === 'git' && command[1] === 'worktree' && command[2] === 'add') {
+          worktreeAttempts += 1
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'fatal: could not lock config file .git/config.lock: File exists',
+          }
+        }
+
+        return createFakeShell().shellRunner(command, options)
+      },
+      idGenerator: () => 'task-lock-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await assert.rejects(
+      () =>
+        service.dispatchTask({
+          projectRoot,
+          title: 'Trigger config lock conflict',
+          instructions: 'Simulate concurrent worktree prepare contention.',
+          taskType: 'write',
+          wait: false,
+        }),
+      /repository is busy/
+    )
+
+    assert.equal(worktreeAttempts, 3)
+    const task = service.getTask(projectRoot, 'task-lock-1')
+    assert.equal(task?.status, 'failed')
+    assert.equal(task?.errorCode, 'dispatch_failed')
+    assert.match(task?.errorMessage ?? '', /worktree_prepare_conflict/)
+    assert.match(task?.errorMessage ?? '', /config\.lock/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service retries worktree prepare on index.lock conflict before failing', async () => {
+  const projectRoot = createCommittedGitRepo()
+  let worktreeAttempts = 0
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner: async (command, options) => {
+        if (command[0] === 'git' && command[1] === 'worktree' && command[2] === 'add') {
+          worktreeAttempts += 1
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: "fatal: Unable to create '/repo/.git/index.lock': File exists",
+          }
+        }
+
+        return createFakeShell().shellRunner(command, options)
+      },
+      idGenerator: () => 'task-lock-idx',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await assert.rejects(
+      () =>
+        service.dispatchTask({
+          projectRoot,
+          title: 'Trigger index lock conflict',
+          instructions: 'Simulate concurrent index.lock contention.',
+          taskType: 'write',
+          wait: false,
+        }),
+      /repository is busy/
+    )
+
+    assert.equal(worktreeAttempts, 3)
+    const task = service.getTask(projectRoot, 'task-lock-idx')
+    assert.equal(task?.status, 'failed')
+    assert.match(task?.errorMessage ?? '', /worktree_prepare_conflict/)
+    assert.match(task?.errorMessage ?? '', /index\.lock/)
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }
@@ -361,7 +452,6 @@ test('service records team runtime artifacts for codex teammate launches', async
       title: 'Review checkout patch',
       instructions: 'Review the current patch for correctness only.',
       taskType: 'read',
-      allowSharedWriteFallback: false,
       wait: false,
       agentFacade: {
         schemaVersion: 1,
@@ -461,7 +551,6 @@ test('service preserves job_worker dispatch metadata and skips interactive team 
       title: 'Apply one narrow fix',
       instructions: 'Apply one narrow fix only and return a compact result.',
       taskType: 'write',
-      allowSharedWriteFallback: false,
       wait: false,
       agentFacade: metadata,
     })
@@ -481,6 +570,46 @@ test('service preserves job_worker dispatch metadata and skips interactive team 
     assert.equal(existsSync(resolveTeamRuntimeConfigPath(projectRoot, 'checkout')), false)
     assert.equal(existsSync(resolveTeamRuntimeTaskListPath(projectRoot, 'checkout')), false)
     assert.equal(existsSync(resolveTeamRuntimeMailboxPath(projectRoot, 'checkout')), false)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service synthesizes agent facade metadata when dispatch omits agentFacade', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-synth-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Synthesized facade test',
+      instructions: 'Verify that a naked dispatch gets default agent identity.',
+      taskType: 'read',
+      wait: false,
+    })
+
+    const artifacts = resolveTaskArtifacts(projectRoot, 'task-synth-1')
+    const request = JSON.parse(readFileSync(artifacts.requestPath, 'utf8'))
+    const eventsText = readFileSync(artifacts.agentEventsPath, 'utf8')
+    const events = eventsText
+      .trim()
+      .split('\n')
+      .map((line: string) => JSON.parse(line))
+
+    assert.equal(request.agentFacade.kind, 'cco-native-agent-request')
+    assert.equal(request.agentFacade.agentId, 'task-synth-1')
+    assert.equal(request.agentFacade.executor, 'codex')
+    assert.equal(request.agentFacade.lineage.sourceKind, 'direct')
+    assert.ok(events.some((e: { subtype: string }) => e.subtype === 'task_started'))
+    assert.ok(events.some((e: { subtype: string }) => e.subtype === 'task_progress'))
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }

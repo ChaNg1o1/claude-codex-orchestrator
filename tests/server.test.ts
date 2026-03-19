@@ -121,7 +121,6 @@ test('server validates input and forwards dispatch requests to the service', asy
     title: 'Inspect checkout flake',
     instructions: 'Find the cause and propose a minimal fix.',
     taskType: 'read',
-    allowSharedWriteFallback: false,
     wait: false,
   })
 
@@ -135,7 +134,6 @@ test('server validates input and forwards dispatch requests to the service', asy
         title: 'bad input',
         instructions: 'bad input',
         taskType: 'read',
-        allowSharedWriteFallback: false,
         wait: false,
       }),
     /absolute path/

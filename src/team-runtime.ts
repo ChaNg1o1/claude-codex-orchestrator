@@ -66,7 +66,7 @@ interface TeamMailboxEventInput {
   createdAt?: string | undefined
 }
 
-const TEAM_LEAD_NAME = 'team-lead'
+export const TEAM_LEAD_NAME = 'team-lead'
 const TEAM_LEAD_AGENT_ID = 'team-lead'
 const DEFAULT_MAILBOX_LIMIT = 50
 

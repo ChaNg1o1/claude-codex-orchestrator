@@ -1,3 +1,7 @@
+import { existsSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 export interface AcpxSessionCommandInput {
   workspacePath: string
   sessionName: string
@@ -8,7 +12,19 @@ export interface AcpxPromptCommandInput extends AcpxSessionCommandInput {
 }
 
 export function resolveAcpxCommand(): string {
-  return process.env.CCO_ACPX_BIN?.trim() || 'acpx'
+  if (process.env.CCO_ACPX_BIN?.trim()) {
+    return process.env.CCO_ACPX_BIN.trim()
+  }
+
+  // Resolve from local node_modules so the binary is found regardless of
+  // how the process was started (npm run, direct node invocation, cco wrapper).
+  const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const localBin = path.join(pkgRoot, 'node_modules', '.bin', 'acpx')
+  if (existsSync(localBin)) {
+    return localBin
+  }
+
+  return 'acpx'
 }
 
 export function buildEnsureAcpxSessionCommand(

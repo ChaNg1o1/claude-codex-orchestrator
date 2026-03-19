@@ -2,18 +2,32 @@ import { execFileSync } from 'node:child_process'
 
 import { resolveWorktreeDir } from './paths.js'
 import type { CodexTaskType, WorkspacePlan } from './types.js'
+import type { CommandResult, ShellRunner } from './service.js'
+
+const WORKTREE_PREPARE_MAX_ATTEMPTS = 3
+const WORKTREE_PREPARE_RETRY_DELAY_MS = 150
 
 export interface PlanWorkspaceInput {
   projectRoot: string
   taskId: string
   taskType: CodexTaskType
-  allowSharedWriteFallback: boolean
 }
 
 export class WorkspacePlanError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'WorkspacePlanError'
+  }
+}
+
+export class WorktreePrepareConflictError extends Error {
+  readonly code = 'worktree_prepare_conflict'
+  readonly stderr: string
+
+  constructor(message: string, stderr: string) {
+    super(message)
+    this.name = 'WorktreePrepareConflictError'
+    this.stderr = stderr
   }
 }
 
@@ -76,16 +90,59 @@ export function planWorkspace(input: PlanWorkspaceInput): WorkspacePlan {
     }
   }
 
-  if (input.allowSharedWriteFallback) {
-    return {
-      workspaceMode: 'shared',
-      workspacePath: input.projectRoot,
-      prepareCommands: [],
+  throw new WorkspacePlanError(
+    'Write-capable tasks require an isolated worktree, but the target project is not a git repository.'
+  )
+}
+
+export async function prepareWorkspace(input: {
+  projectRoot: string
+  workspacePlan: WorkspacePlan
+  shellRunner: ShellRunner
+  sleep: (ms: number) => Promise<void>
+}): Promise<void> {
+  const { projectRoot, workspacePlan, shellRunner, sleep } = input
+
+  for (const command of workspacePlan.prepareCommands) {
+    if (isGitWorktreeAddCommand(command)) {
+      await runWorktreeAddWithRetry({ projectRoot, command, shellRunner, sleep })
+      continue
+    }
+
+    const result = await shellRunner(command, { cwd: projectRoot })
+    if (result.exitCode !== 0) {
+      throw new Error(`Workspace preparation failed: ${result.stderr || result.stdout}`)
+    }
+  }
+}
+
+async function runWorktreeAddWithRetry(input: {
+  projectRoot: string
+  command: string[]
+  shellRunner: ShellRunner
+  sleep: (ms: number) => Promise<void>
+}): Promise<void> {
+  let lastResult: CommandResult | null = null
+
+  for (let attempt = 1; attempt <= WORKTREE_PREPARE_MAX_ATTEMPTS; attempt += 1) {
+    const result = await input.shellRunner(input.command, { cwd: input.projectRoot })
+    if (result.exitCode === 0) {
+      return
+    }
+
+    lastResult = result
+    if (!isRetriableGitLockError(result)) {
+      throw new Error(`Workspace preparation failed: ${result.stderr || result.stdout}`)
+    }
+
+    if (attempt < WORKTREE_PREPARE_MAX_ATTEMPTS) {
+      await input.sleep(WORKTREE_PREPARE_RETRY_DELAY_MS * attempt)
     }
   }
 
-  throw new WorkspacePlanError(
-    'Write-capable tasks require an isolated worktree, but the target project is not a git repository.'
+  throw new WorktreePrepareConflictError(
+    'Failed to prepare isolated worktree because the repository is busy. Retry once the concurrent git operation finishes.',
+    lastResult?.stderr || lastResult?.stdout || ''
   )
 }
 
@@ -117,4 +174,18 @@ function tryGit(projectRoot: string, args: string[]): string | null {
   } catch {
     return null
   }
+}
+
+function isGitWorktreeAddCommand(command: string[]): boolean {
+  return command[0] === 'git' && command[1] === 'worktree' && command[2] === 'add'
+}
+
+function isRetriableGitLockError(result: CommandResult): boolean {
+  const haystack = `${result.stderr}\n${result.stdout}`
+  return (
+    haystack.includes('.git/config.lock') ||
+    haystack.includes('could not lock config file') ||
+    haystack.includes('index.lock') ||
+    /Unable to create '.*\.lock': File exists/.test(haystack)
+  )
 }

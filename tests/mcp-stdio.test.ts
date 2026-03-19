@@ -188,7 +188,6 @@ test('stdio MCP server runs an interactive subagent end-to-end and exposes paren
         source_kind: 'subagent',
         run_in_background: false,
         task_type: 'read',
-        allow_shared_write_fallback: false,
         timeout_ms: 10000,
       },
     })

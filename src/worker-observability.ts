@@ -34,6 +34,7 @@ export interface WorkerStatusSnapshot {
   approvalMode: string | null
   tokensUsed: number | null
   tokensBudget: number | null
+  toolUses: number | null
   activeTool: {
     toolCallId: string
     kind: string
@@ -126,6 +127,7 @@ export class WorkerEventObserver {
       approvalMode: null,
       tokensUsed: null,
       tokensBudget: null,
+      toolUses: null,
       activeTool: null,
       lastActivity: 'Worker bootstrapped.',
       recentActivity: ['Worker bootstrapped.'],
@@ -138,7 +140,8 @@ export class WorkerEventObserver {
   start(): void {
     const includeInteractiveTeamContext = this.nativeAgent?.lineage?.sourceKind !== 'job_worker'
     const header = [
-      '=== Codex Worker ===',
+      '=== Codex-backed Worker ===',
+      'Backend: Codex-backed',
       `Task: ${this.taskId}`,
       `Title: ${this.title}`,
       `Mode: ${this.workspaceMode} | Type: ${this.taskType}`,
@@ -256,7 +259,7 @@ export class WorkerEventObserver {
           outputFile: this.artifacts.handoffPath,
           usage: {
             total_tokens: this.status.tokensUsed,
-            tool_uses: null,
+            tool_uses: this.status.toolUses,
             duration_ms:
               this.status.finishedAt && this.status.startedAt
                 ? new Date(this.status.finishedAt).getTime() - new Date(this.status.startedAt).getTime()
@@ -422,6 +425,7 @@ export class WorkerEventObserver {
           return
         }
         this.toolStateById.set(toolState.toolCallId, toolState)
+        this.status.toolUses = this.status.toolUses === null ? 1 : this.status.toolUses + 1
         this.status.phase = 'running_tool'
         this.status.activeTool = {
           toolCallId: toolState.toolCallId,
@@ -559,11 +563,11 @@ export class WorkerEventObserver {
         },
         metadata: this.nativeAgent,
         snapshot: {
-          status: this.status.status === 'running' ? 'running' : this.status.status === 'cancelled' ? 'cancelled' : this.status.status === 'succeeded' ? 'succeeded' : 'failed',
+          status: this.status.status,
           summary: this.status.lastActivity,
           usage: {
             total_tokens: this.status.tokensUsed,
-            tool_uses: null,
+            tool_uses: this.status.toolUses,
             duration_ms: null,
           },
           recentActivity: this.status.recentActivity,

@@ -211,7 +211,6 @@ test('service can launch a real tmux-backed worker-runner using a fake acpx bina
       title: 'Edit tracked file through fake codex worker',
       instructions: 'Make one safe tracked-file change and report success.',
       taskType: 'write',
-      allowSharedWriteFallback: false,
       wait: true,
       timeoutMs: 10_000,
     })
@@ -241,7 +240,8 @@ test('service can launch a real tmux-backed worker-runner using a fake acpx bina
     assert.match(handoffText, /cco-task-handoff/)
     assert.match(handoffText, /README.md/)
     assert.match(handoffText, /Continue from .*handoff\.json\./)
-    assert.match(paneLogText, /Codex Worker/)
+    assert.match(paneLogText, /Codex-backed Worker/)
+    assert.match(paneLogText, /Backend: Codex-backed/)
     assert.match(paneLogText, /tool start \| execute \| pid=7331 \| Run append worker change/)
     assert.match(paneLogText, /done \| succeeded \| Fake acpx completed successfully\./)
     assert.doesNotMatch(paneLogText, /"sessionUpdate":"tool_call"/)
@@ -283,7 +283,6 @@ test('real job worker smoke keeps pane output compact and skips team coordinatio
       title: 'Apply one narrow checkout fix',
       instructions: 'Apply one narrow checkout fix and return a compact result.',
       taskType: 'write',
-      allowSharedWriteFallback: false,
       wait: true,
       timeoutMs: 10_000,
       agentFacade: {

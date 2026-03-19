@@ -27,6 +27,7 @@ import {
   appendTeamMailboxEvent,
   buildTeamMailboxDigest,
   loadTeamRuntimeSnapshot,
+  TEAM_LEAD_NAME,
   recordManagedTeammateRoute,
   readTeamMailboxEvents,
 } from './team-runtime.js'
@@ -90,7 +91,6 @@ const dispatchSchema = z.object({
   title: z.string().min(1),
   instructions: z.string().min(1),
   taskType: z.enum(['read', 'write', 'hybrid']),
-  allowSharedWriteFallback: z.boolean().default(false),
   wait: z.boolean().default(false),
   timeoutMs: z.number().int().positive().optional(),
 })
@@ -136,7 +136,6 @@ const agentToolSchema = z.object({
   cwd: z.string().optional(),
   projectRoot: z.string().optional(),
   task_type: z.enum(['read', 'write', 'hybrid']).optional(),
-  allow_shared_write_fallback: z.boolean().optional(),
   timeout_ms: z.number().int().positive().optional(),
 }).superRefine((value, context) => {
   const root = value.cwd ?? value.projectRoot
@@ -401,7 +400,6 @@ export class ClaudeCodexOrchestratorServer {
           'title',
           'instructions',
           'taskType',
-          'allowSharedWriteFallback',
           'wait',
         ],
         properties: {
@@ -409,7 +407,6 @@ export class ClaudeCodexOrchestratorServer {
           title: { type: 'string' },
           instructions: { type: 'string' },
           taskType: { type: 'string', enum: ['read', 'write', 'hybrid'] },
-          allowSharedWriteFallback: { type: 'boolean' },
           wait: { type: 'boolean' },
           timeoutMs: { type: 'number' },
         },
@@ -450,7 +447,6 @@ export class ClaudeCodexOrchestratorServer {
           cwd: { type: 'string' },
           projectRoot: { type: 'string' },
           task_type: { type: 'string', enum: ['read', 'write', 'hybrid'] },
-          allow_shared_write_fallback: { type: 'boolean' },
           timeout_ms: { type: 'number' },
         },
       },
@@ -931,7 +927,6 @@ export class ClaudeCodexOrchestratorServer {
       title: buildAgentTitle(input.description ?? null, input.prompt),
       instructions: input.prompt,
       taskType,
-      allowSharedWriteFallback: input.allow_shared_write_fallback ?? false,
       wait: !runInBackground,
       timeoutMs,
       agentFacade: routedMetadata,
@@ -989,7 +984,7 @@ export class ClaudeCodexOrchestratorServer {
       shutdownRequestId = randomUUID()
       appendTeamMailboxEvent(projectRoot, resolved.metadata.teamName, {
         type: 'shutdown_request',
-        from: resolved.metadata.lineage.parentAgentId ?? 'team-lead',
+        from: resolved.metadata.lineage.parentAgentId ?? TEAM_LEAD_NAME,
         to: resolved.metadata.name,
         roleKey: resolved.metadata.roleKey,
         executor: resolved.metadata.executor,
@@ -1092,7 +1087,7 @@ export class ClaudeCodexOrchestratorServer {
         team_name: snapshot.context.teamName,
         team_context: snapshot.context,
         teamContext: snapshot.context,
-        lead_name: 'team-lead',
+        lead_name: TEAM_LEAD_NAME,
         members: this.pruneTeamMembersForBudget(snapshot.config.members, effectiveBudget),
         tasks: this.pruneTeamTasksForBudget(snapshot.taskList.items, effectiveBudget),
         mailbox_path: snapshot.context.mailboxPath,

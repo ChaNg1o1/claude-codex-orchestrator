@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "claude-codex-orchestrator": "./dist/index.js"
+    "claude-codex-orchestrator": "./dist/index.js",
+    "cco": "./dist/cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

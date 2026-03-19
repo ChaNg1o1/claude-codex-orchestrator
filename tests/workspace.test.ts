@@ -38,7 +38,6 @@ test('read tasks default to the shared project workspace', () => {
       projectRoot,
       taskId: 'task-100',
       taskType: 'read',
-      allowSharedWriteFallback: false,
     })
 
     assert.equal(plan.workspaceMode, 'shared')
@@ -57,7 +56,6 @@ test('write tasks in git repos default to isolated worktrees', () => {
       projectRoot,
       taskId: 'task-101',
       taskType: 'write',
-      allowSharedWriteFallback: false,
     })
 
     assert.equal(plan.workspaceMode, 'isolated')
@@ -79,7 +77,6 @@ test('write tasks in git repos without a resolvable HEAD use an isolated snapsho
       projectRoot,
       taskId: 'task-103',
       taskType: 'write',
-      allowSharedWriteFallback: false,
     })
 
     assert.equal(plan.workspaceMode, 'isolated')
@@ -118,7 +115,7 @@ test('write tasks in git repos without a resolvable HEAD use an isolated snapsho
   }
 })
 
-test('write tasks in non-git repos are rejected unless fallback is explicitly allowed', () => {
+test('write tasks in non-git repos are always rejected', () => {
   const projectRoot = createDirectory('cco-workspace-non-git-')
 
   try {
@@ -128,22 +125,11 @@ test('write tasks in non-git repos are rejected unless fallback is explicitly al
           projectRoot,
           taskId: 'task-102',
           taskType: 'write',
-          allowSharedWriteFallback: false,
         }),
       (error: unknown) =>
         error instanceof WorkspacePlanError &&
         error.message.includes('isolated worktree')
     )
-
-    const fallback = planWorkspace({
-      projectRoot,
-      taskId: 'task-102',
-      taskType: 'write',
-      allowSharedWriteFallback: true,
-    })
-
-    assert.equal(fallback.workspaceMode, 'shared')
-    assert.equal(fallback.workspacePath, projectRoot)
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }

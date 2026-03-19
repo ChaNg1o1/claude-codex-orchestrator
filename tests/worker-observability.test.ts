@@ -209,12 +209,14 @@ test('worker observer keeps raw ndjson but renders pane output for humans', () =
       activeTool: { toolCallId: string } | null
       tokensUsed: number
       tokensBudget: number
+      toolUses: number | null
     }
 
     assert.match(rawProgress, /"sessionUpdate":"tool_call"/)
     assert.match(rawProgress, /"session\/request_permission"/)
 
-    assert.match(paneLog, /Codex Worker/)
+    assert.match(paneLog, /Codex-backed Worker/)
+    assert.match(paneLog, /Backend: Codex-backed/)
     assert.match(paneLog, /phase=ensure_session/)
     assert.match(paneLog, /acpx session ensured/)
     assert.match(paneLog, /session ready \| id=sess-123 \| mode=read-only \| model=gpt-5\.4/)
@@ -231,10 +233,35 @@ test('worker observer keeps raw ndjson but renders pane output for humans', () =
     assert.equal(statusSnapshot.status, 'succeeded')
     assert.equal(statusSnapshot.tokensUsed, 1000)
     assert.equal(statusSnapshot.tokensBudget, 8000)
+    assert.equal(statusSnapshot.toolUses, 1)
     assert.equal(statusSnapshot.activeTool, null)
     assert.equal(statusSnapshot.lastActivity, 'Printed HelloWorld.')
 
     assert.match(fixture.renderedStdout.join(''), /tool start \| read \| pid=4242/)
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker observer keeps usage unknown until usage and tool events arrive', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.complete({
+      status: 'succeeded',
+      summary: 'No usage events were emitted.',
+    })
+
+    const statusSnapshot = JSON.parse(readFileSync(fixture.artifacts.statusPath, 'utf8')) as {
+      tokensUsed: number | null
+      tokensBudget: number | null
+      toolUses: number | null
+    }
+
+    assert.equal(statusSnapshot.tokensUsed, null)
+    assert.equal(statusSnapshot.tokensBudget, null)
+    assert.equal(statusSnapshot.toolUses, null)
   } finally {
     rmSync(fixture.projectRoot, { recursive: true, force: true })
   }
@@ -370,6 +397,129 @@ test('worker observer suppresses interactive team metadata in job worker pane he
     assert.doesNotMatch(paneLog, /Role brief: Apply one isolated fix only\./)
     assert.doesNotMatch(paneLog, /Split pane: yes/)
     assert.match(paneLog, /Executor: codex/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker observer emits task_notification with tool_uses in agent-events.ndjson', () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-observer-e2e-notify-'))
+  const artifacts = resolveTaskArtifacts(projectRoot, 'task-e2e-notify')
+  const observer = new WorkerEventObserver({
+    taskId: 'task-e2e-notify',
+    title: 'E2E notification test',
+    taskType: 'read',
+    workspaceMode: 'shared',
+    workspacePath: '/tmp/demo-workspace',
+    sessionName: 'task-e2e-notify',
+    artifacts,
+    nativeAgent: {
+      schemaVersion: 1,
+      kind: 'cco-native-agent-request',
+      agentId: 'agent-e2e-notify',
+      agentType: 'default',
+      description: 'E2E notification test',
+      prompt: 'Test tool_uses notification.',
+      runInBackground: true,
+      model: null,
+      cwd: '/tmp/demo-workspace',
+      taskType: 'read',
+      name: null,
+      teamName: null,
+      roleKey: null,
+      executor: 'codex',
+      teamGoal: null,
+      roleBrief: null,
+      color: null,
+      isSplitpane: false,
+      lineage: {
+        agentId: 'agent-e2e-notify',
+        parentAgentId: null,
+        rootAgentId: 'agent-e2e-notify',
+        depth: 0,
+        sourceKind: 'direct',
+        roleName: null,
+      },
+      collaborationContract: {
+        schemaVersion: 1,
+        sourceKind: 'direct',
+        contextBudget: 'balanced',
+        summaryPreference: 'compact',
+        defaultEscalationPath: 'capsule_then_raw',
+      },
+      teamContext: null,
+    },
+    now: () => new Date('2026-03-19T14:00:00.000Z'),
+  })
+
+  try {
+    observer.start()
+    observer.notePhase('dispatch_prompt', 'Dispatching task prompt')
+    observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        result: {
+          sessionId: 'sess-e2e',
+          modes: { currentModeId: 'read-only' },
+          models: { currentModelId: 'gpt-5.4' },
+        },
+      })}\n`
+    )
+    observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-e2e',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call-e2e-1',
+            title: 'Read README.md',
+            kind: 'read',
+            status: 'in_progress',
+            locations: [{ path: '/tmp/demo-workspace/README.md' }],
+            rawInput: { process_id: '9999' },
+          },
+        },
+      })}\n`
+    )
+    observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-e2e',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call-e2e-1',
+            status: 'completed',
+            rawOutput: {
+              exit_code: 0,
+              duration: { secs: 0, nanos: 30000000 },
+            },
+          },
+        },
+      })}\n`
+    )
+    observer.complete({
+      status: 'succeeded',
+      summary: 'Read one file successfully.',
+    })
+
+    const eventsText = readFileSync(artifacts.agentEventsPath, 'utf8')
+    const events = eventsText
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line)) as Array<{
+      type: string
+      subtype: string
+      usage?: { tool_uses?: number | null }
+    }>
+
+    const notification = events.find((e) => e.subtype === 'task_notification')
+    assert.ok(notification, 'expected a task_notification event')
+    assert.equal(notification!.usage?.tool_uses, 1)
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }

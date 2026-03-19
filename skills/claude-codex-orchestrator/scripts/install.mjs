@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { cpSync, existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -113,13 +113,25 @@ if (options.agentScope !== 'none') {
   const agentBaseDir = options.agentScope === 'project'
     ? path.join(options.projectRoot, '.claude', 'agents')
     : path.join(claudeHome, 'agents')
-  const agentDestination = path.join(agentBaseDir, 'codex-worker.md')
-  copyPath(path.join(assetDir, 'codex-worker.md'), agentDestination, options.force)
-  installedPaths.push({
-    type: 'agent',
-    path: agentDestination,
-  })
+
+  const agentFiles = readdirSync(assetDir)
+    .filter(f => f.startsWith('codex-') && f.endsWith('.md'))
+
+  for (const agentFile of agentFiles) {
+    const agentDestination = path.join(agentBaseDir, agentFile)
+    copyPath(path.join(assetDir, agentFile), agentDestination, options.force)
+    installedPaths.push({ type: 'agent', path: agentDestination })
+  }
 }
+
+const binDir = path.join(claudeHome, 'bin')
+ensureDir(binDir)
+const ccoWrapper = path.join(binDir, 'cco')
+const projectRoot = path.resolve(skillDir, '..', '..')
+const cliPath = path.join(projectRoot, 'dist', 'cli.js')
+writeFileSync(ccoWrapper, `#!/usr/bin/env bash\nexec node "${cliPath}" "$@"\n`)
+chmodSync(ccoWrapper, 0o755)
+installedPaths.push({ type: 'cli', path: ccoWrapper })
 
 if (options.projectRoot) {
   const roleRoutingDestination = path.join(options.projectRoot, '.claude', 'role-routing.json')
