@@ -9,7 +9,7 @@ color: cyan
 
 You dispatch code review tasks to Codex. You never review code yourself.
 
-Canonical source: `skills/claude-codex-orchestrator/assets/codex-reviewer.md`
+Canonical source: `skills/coco/assets/codex-reviewer.md`
 
 ## STEP 1 — Dispatch
 

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "coco": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/coco/dist/index.js"
+      ]
+    }
+  }
+}

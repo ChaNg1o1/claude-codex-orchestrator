@@ -8,7 +8,7 @@ const TERMINAL_TASK_STATUSES = new Set<TaskStatus>(['succeeded', 'failed', 'canc
 
 const ALLOWED_TRANSITIONS: Record<Exclude<TaskStatus, 'succeeded' | 'failed' | 'cancelled'>, TaskStatus[]> = {
   queued: ['launching'],
-  launching: ['running', 'failed'],
+  launching: ['running', 'failed', 'cancel_requested'],
   running: ['succeeded', 'failed', 'cancel_requested'],
   cancel_requested: ['cancelled', 'failed'],
 }
@@ -26,6 +26,7 @@ interface TaskRow {
   tmux_session: string | null
   tmux_window: string | null
   tmux_pane: string | null
+  worker_pid: number | null
   result_summary: string | null
   result_payload_path: string | null
   error_code: string | null
@@ -139,32 +140,36 @@ export class TaskStore {
     return rows.map(mapTaskRow)
   }
 
-  updateTask(taskId: string, patch: Partial<Pick<TaskRecord, 'tmuxSession' | 'tmuxWindow' | 'tmuxPane' | 'resultSummary' | 'resultPayloadPath' | 'errorCode' | 'errorMessage'>>): TaskRecord {
-    const current = this.getTaskOrThrow(taskId)
-    const now = nowIso()
+  updateTask(taskId: string, patch: { [K in keyof Pick<TaskRecord, 'tmuxSession' | 'tmuxWindow' | 'tmuxPane' | 'workerPid' | 'resultSummary' | 'resultPayloadPath' | 'errorCode' | 'errorMessage'>]?: Pick<TaskRecord, K>[K] | null }): TaskRecord {
+    this.withTransaction(() => {
+      const current = this.getTaskOrThrow(taskId)
+      const now = nowIso()
 
-    this.db.prepare(`
-      update tasks
-      set tmux_session = ?,
-          tmux_window = ?,
-          tmux_pane = ?,
-          result_summary = ?,
-          result_payload_path = ?,
-          error_code = ?,
-          error_message = ?,
-          updated_at = ?
-      where task_id = ?
-    `).run(
-      patch.tmuxSession ?? current.tmuxSession,
-      patch.tmuxWindow ?? current.tmuxWindow,
-      patch.tmuxPane ?? current.tmuxPane,
-      patch.resultSummary ?? current.resultSummary,
-      patch.resultPayloadPath ?? current.resultPayloadPath,
-      patch.errorCode ?? current.errorCode,
-      patch.errorMessage ?? current.errorMessage,
-      now,
-      taskId
-    )
+      this.db.prepare(`
+        update tasks
+        set tmux_session = ?,
+            tmux_window = ?,
+            tmux_pane = ?,
+            worker_pid = ?,
+            result_summary = ?,
+            result_payload_path = ?,
+            error_code = ?,
+            error_message = ?,
+            updated_at = ?
+        where task_id = ?
+      `).run(
+        'tmuxSession' in patch ? patch.tmuxSession : current.tmuxSession,
+        'tmuxWindow' in patch ? patch.tmuxWindow : current.tmuxWindow,
+        'tmuxPane' in patch ? patch.tmuxPane : current.tmuxPane,
+        'workerPid' in patch ? patch.workerPid : current.workerPid,
+        'resultSummary' in patch ? patch.resultSummary : current.resultSummary,
+        'resultPayloadPath' in patch ? patch.resultPayloadPath : current.resultPayloadPath,
+        'errorCode' in patch ? patch.errorCode : current.errorCode,
+        'errorMessage' in patch ? patch.errorMessage : current.errorMessage,
+        now,
+        taskId
+      )
+    })
 
     return this.getTaskOrThrow(taskId)
   }
@@ -300,6 +305,7 @@ export class TaskStore {
     this.db.exec(`
       pragma journal_mode = wal;
       pragma synchronous = normal;
+      pragma busy_timeout = 5000;
       pragma foreign_keys = on;
     `)
   }
@@ -339,6 +345,7 @@ export class TaskStore {
     `)
 
     this.ensureColumn('blackboard_state', 'next_version', 'integer not null default 1')
+    this.ensureColumn('tasks', 'worker_pid', 'integer')
 
     const now = nowIso()
     this.db.prepare(`
@@ -408,6 +415,10 @@ export class TaskStore {
   }
 
   private ensureColumn(tableName: string, columnName: string, definition: string): void {
+    if (!/^[a-z_]+$/.test(tableName) || !/^[a-z_]+$/.test(columnName)) {
+      throw new Error(`Invalid identifier: ${tableName}.${columnName}`)
+    }
+
     const columns = this.db.prepare(`pragma table_info(${tableName})`).all() as Array<{
       name: string
     }>
@@ -486,6 +497,7 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     tmuxSession: row.tmux_session,
     tmuxWindow: row.tmux_window,
     tmuxPane: row.tmux_pane,
+    workerPid: row.worker_pid,
     resultSummary: row.result_summary,
     resultPayloadPath: row.result_payload_path,
     errorCode: row.error_code,

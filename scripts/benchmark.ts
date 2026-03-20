@@ -342,7 +342,7 @@ async function benchmarkDigestRead(
 }
 
 function printReport(report: BenchmarkReport): void {
-  console.log('claude-codex-orchestrator benchmark')
+  console.log('coco benchmark')
   console.log(`generated_at: ${report.generatedAt}`)
   console.log(`iterations: ${report.iterations}`)
   console.log('')

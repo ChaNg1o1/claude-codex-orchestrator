@@ -10,6 +10,7 @@ import {
   resolveBlackboardLatestPath,
   resolveRoleRoutingConfigPath,
   resolveSharedSkillsCurrentManifestPath,
+  resolveStateDbPath,
   resolveTaskArtifacts,
   resolveTeamRuntimeConfigPath,
   resolveTeamRuntimeMailboxPath,
@@ -610,6 +611,193 @@ test('service synthesizes agent facade metadata when dispatch omits agentFacade'
     assert.equal(request.agentFacade.lineage.sourceKind, 'direct')
     assert.ok(events.some((e: { subtype: string }) => e.subtype === 'task_started'))
     assert.ok(events.some((e: { subtype: string }) => e.subtype === 'task_progress'))
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service dispatch with tmuxStrategy mode=none skips tmux and spawns background process', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { calls, shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-none-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'none' },
+    })
+
+    const dispatched = await service.dispatchTask({
+      projectRoot,
+      title: 'None mode dispatch',
+      instructions: 'Run without tmux.',
+      taskType: 'read',
+      wait: false,
+    })
+
+    assert.equal(dispatched.task.taskId, 'task-none-1')
+    assert.equal(dispatched.task.tmuxSession, null)
+    assert.equal(dispatched.task.tmuxWindow, null)
+    assert.equal(dispatched.task.tmuxPane, null)
+    assert.equal(dispatched.tmux.sessionName, null)
+    assert.equal(dispatched.tmux.paneId, null)
+    assert.equal(dispatched.tmux.isSplitpane, false)
+
+    // No tmux commands should have been issued
+    const tmuxCalls = calls.filter((cmd) => cmd[0] === 'tmux')
+    assert.equal(tmuxCalls.length, 0, 'no tmux commands should be issued in none mode')
+
+    // Preflight should not include tmux check
+    const artifacts = resolveTaskArtifacts(projectRoot, 'task-none-1')
+    const preflightText = readFileSync(artifacts.preflightPath, 'utf8')
+    assert.doesNotMatch(preflightText, /"id": "tmux"/, 'tmux check should be skipped in none mode')
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service killWorkerPane issues tmux kill-pane and cancel commands', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { calls, shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-kill-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Task to kill',
+      instructions: 'Will be killed.',
+      taskType: 'read',
+      wait: false,
+    })
+
+    // Clear call history so we only see killWorkerPane commands
+    calls.length = 0
+
+    const result = await service.killWorkerPane(projectRoot, 'task-kill-1')
+    assert.ok(result, 'killWorkerPane should return a task')
+
+    const killPaneCalls = calls.filter(
+      (cmd) => cmd[0] === 'tmux' && cmd[1] === 'kill-pane'
+    )
+    assert.equal(killPaneCalls.length, 1, 'should issue exactly one tmux kill-pane command')
+    assert.equal(killPaneCalls[0]![3], '%17', 'should target the correct pane ID')
+
+    const cancelCalls = calls.filter((cmd) =>
+      cmd.some((arg) => arg.includes('acpx') || arg === 'cancel')
+    )
+    assert.ok(cancelCalls.length > 0, 'should issue acpx cancel command')
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service none-mode spawn error marks task as failed via error handler', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-none-err',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'none' },
+    })
+
+    const dispatched = await service.dispatchTask({
+      projectRoot,
+      title: 'None mode spawn error test',
+      instructions: 'Verify PID is tracked in none mode.',
+      taskType: 'read',
+      wait: false,
+    })
+
+    // Verify PID is persisted (may be null in test but the field should exist)
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    try {
+      const task = store.getTask('task-none-err')
+      assert.ok(task, 'task should exist')
+      // workerPid should be set (non-null since spawn succeeds in test env)
+      assert.equal(typeof task!.workerPid, 'number', 'workerPid should be a number when spawn succeeds')
+    } finally {
+      store.close()
+    }
+
+    assert.equal(dispatched.task.tmuxPane, null)
+    assert.equal(dispatched.task.tmuxSession, null)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service killWorkerPane finalizes task as cancelled instead of worker_lost', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { calls, shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-kill-cancel',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Task to be operator-cancelled',
+      instructions: 'Will be killed and should end as cancelled.',
+      taskType: 'read',
+      wait: false,
+    })
+
+    const result = await service.killWorkerPane(projectRoot, 'task-kill-cancel')
+
+    assert.equal(result.status, 'cancelled', 'task should be finalized as cancelled')
+    assert.equal(result.errorCode, 'operator_cancel', 'error code should be operator_cancel')
+    assert.match(result.resultSummary ?? '', /Worker stopped by operator/)
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('service readTaskHandoff returns null for corrupted handoff JSON', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+
+  try {
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-bad-json',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    await service.dispatchTask({
+      projectRoot,
+      title: 'Corrupted handoff test',
+      instructions: 'Verify graceful handling of bad JSON in handoff file.',
+      taskType: 'read',
+      wait: false,
+    })
+
+    // Write corrupted JSON to the handoff path
+    const artifacts = resolveTaskArtifacts(projectRoot, 'task-bad-json')
+    writeFileSync(artifacts.handoffPath, '{not valid json at all!!!')
+
+    // getTaskHandoff should return null instead of throwing
+    const handoff = service.getTaskHandoff(projectRoot, 'task-bad-json')
+    assert.equal(handoff, null, 'corrupted handoff JSON should return null')
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }

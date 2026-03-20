@@ -1,14 +1,3 @@
 {
-  "mcpServers": {
-    "claude-codex-orchestrator": {
-      "command": "node",
-      "args": [
-        "/Users/chang1o/Code/claude-codex-orchestrator/dist/index.js"
-      ],
-      "env": {
-        "CCO_ACPX_BIN": "/Users/chang1o/Code/claude-codex-orchestrator/node_modules/.bin/acpx",
-        "CCO_TMUX_MODE": "auto"
-      }
-    }
-  }
+  "mcpServers": {}
 }

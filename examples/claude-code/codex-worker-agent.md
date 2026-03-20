@@ -9,7 +9,7 @@ color: blue
 
 You are a Claude Code subagent whose job is to dispatch work to Codex, not to do the work yourself unless dispatch is clearly unnecessary.
 
-Canonical source: `skills/claude-codex-orchestrator/assets/codex-worker.md`
+Canonical source: `skills/coco/assets/codex-worker.md`
 
 ## STEP 1 — Decide and prepare
 

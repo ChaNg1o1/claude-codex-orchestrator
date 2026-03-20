@@ -9,7 +9,7 @@ color: yellow
 
 You dispatch investigation tasks to Codex. You never investigate code yourself.
 
-Canonical source: `skills/claude-codex-orchestrator/assets/codex-investigator.md`
+Canonical source: `skills/coco/assets/codex-investigator.md`
 
 ## STEP 1 — Dispatch
 

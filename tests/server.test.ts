@@ -32,7 +32,6 @@ test('server lists the expected MCP tools', () => {
 
   const toolNames = server.listTools().map((tool) => tool.name).sort()
   assert.deepEqual(toolNames, [
-    'Agent',
     'AgentClose',
     'AgentEvents',
     'AgentResult',
@@ -55,8 +54,11 @@ test('server lists the expected MCP tools', () => {
 })
 
 test('server validates input and forwards dispatch requests to the service', async () => {
+  let capturedInput: any = null
   const server = new ClaudeCodexOrchestratorServer({
-    dispatchTask: async (input) => ({
+    dispatchTask: async (input) => {
+      capturedInput = input
+      return ({
       task: {
         taskId: 'task-700',
         title: input.title,
@@ -99,7 +101,8 @@ test('server validates input and forwards dispatch requests to the service', asy
         summaryPath: '/tmp/demo/.cco/tasks/task-700/summary.md',
       },
       handoff: null,
-    }),
+    })
+    },
     getTask: () => null,
     getTaskHandoff: () => null,
     listTasks: () => [],
@@ -124,8 +127,18 @@ test('server validates input and forwards dispatch requests to the service', asy
     wait: false,
   })
 
-  assert.match(result, /task-700/)
-  assert.match(result, /Inspect checkout flake/)
+  const parsed = JSON.parse(result)
+  assert.equal(parsed.task.taskId, 'task-700')
+  assert.equal(parsed.task.title, 'Inspect checkout flake')
+  assert.equal(parsed.task.instructions, 'Find the cause and propose a minimal fix.')
+  assert.equal(parsed.task.taskType, 'read')
+
+  // Verify the service received the correct input
+  assert.ok(capturedInput, 'dispatchTask should have been called')
+  assert.equal(capturedInput.projectRoot, '/tmp/demo')
+  assert.equal(capturedInput.title, 'Inspect checkout flake')
+  assert.equal(capturedInput.taskType, 'read')
+  assert.equal(capturedInput.wait, false)
 
   await assert.rejects(
     () =>
@@ -140,339 +153,8 @@ test('server validates input and forwards dispatch requests to the service', asy
   )
 })
 
-test('Agent facade dispatches with native-like input and returns async launch payload', async () => {
-  let capturedInput: any = null
-  const server = new ClaudeCodexOrchestratorServer({
-    dispatchTask: async (input) => {
-      capturedInput = input
-      return {
-        task: {
-          taskId: 'task-agent-1',
-          title: input.title,
-          instructions: input.instructions,
-          taskType: input.taskType,
-          workspaceMode: 'isolated',
-          status: 'launching',
-          workspacePath: `${input.projectRoot}/.cco/worktrees/task-agent-1`,
-          blackboardVersion: 0,
-          acpxSessionName: 'task-agent-1',
-          tmuxSession: 'cco-test',
-          tmuxWindow: 'task-agent-1',
-          tmuxPane: '%22',
-          resultSummary: null,
-          resultPayloadPath: null,
-          errorCode: null,
-          errorMessage: null,
-          createdAt: '2026-03-17T00:00:00.000Z',
-          updatedAt: '2026-03-17T00:00:00.000Z',
-          startedAt: null,
-          finishedAt: null,
-        },
-        tmux: {
-          sessionName: 'cco-test',
-          windowName: 'task-agent-1',
-          paneId: '%22',
-        },
-        artifacts: {
-          taskDir: '/tmp/demo/.cco/tasks/task-agent-1',
-          requestPath: '/tmp/demo/.cco/tasks/task-agent-1/request.json',
-          promptPath: '/tmp/demo/.cco/tasks/task-agent-1/prompt.md',
-          preflightPath: '/tmp/demo/.cco/tasks/task-agent-1/preflight.json',
-          progressPath: '/tmp/demo/.cco/tasks/task-agent-1/progress.ndjson',
-          agentEventsPath: '/tmp/demo/.cco/tasks/task-agent-1/agent-events.ndjson',
-          paneLogPath: '/tmp/demo/.cco/tasks/task-agent-1/pane.log',
-          statusPath: '/tmp/demo/.cco/tasks/task-agent-1/status.json',
-          resultPath: '/tmp/demo/.cco/tasks/task-agent-1/result.json',
-          handoffPath: '/tmp/demo/.cco/tasks/task-agent-1/handoff.json',
-          patchPath: '/tmp/demo/.cco/tasks/task-agent-1/patch.diff',
-          summaryPath: '/tmp/demo/.cco/tasks/task-agent-1/summary.md',
-        },
-        handoff: null,
-        timedOut: false,
-      }
-    },
-    getTask: () => null,
-    getTaskHandoff: () => null,
-    listTasks: () => [],
-    publishSharedContext: async () => {
-      throw new Error('not used')
-    },
-    getSharedContext: async () => ({ state: null, content: null, manifestPath: null, manifest: null }),
-    cancelTask: async () => {
-      throw new Error('not used')
-    },
-    listTmuxTargets: () => [],
-    reconcileTask: async () => {
-      throw new Error('not used')
-    },
-  })
-
-  const raw = await server.callTool('Agent', {
-    cwd: '/tmp/demo',
-    prompt: 'Investigate the flaky checkout timeout and explain the root cause.',
-    subagent_type: 'investigator',
-    description: 'Investigate checkout flake',
-  })
-  const result = JSON.parse(raw)
-
-  assert.equal(result.data.status, 'async_launched')
-  assert.equal(result.data.agentType, 'investigator')
-  assert.equal(result.data.tmux_pane_id, '%22')
-  assert.equal(capturedInput.projectRoot, '/tmp/demo')
-  assert.equal(capturedInput.title, 'Investigate checkout flake')
-  assert.equal(capturedInput.taskType, 'read')
-  assert.equal(capturedInput.wait, false)
-  assert.equal(capturedInput.agentFacade.agentType, 'investigator')
-})
-
-test('Agent facade accepts explicit job_worker source kind and defaults its budget to minimal', async () => {
-  let capturedInput: any = null
-  const server = new ClaudeCodexOrchestratorServer({
-    dispatchTask: async (input) => {
-      capturedInput = input
-      return {
-        task: {
-          taskId: 'task-agent-job-1',
-          title: input.title,
-          instructions: input.instructions,
-          taskType: input.taskType,
-          workspaceMode: 'isolated',
-          status: 'launching',
-          workspacePath: `${input.projectRoot}/.cco/worktrees/task-agent-job-1`,
-          blackboardVersion: 0,
-          acpxSessionName: 'task-agent-job-1',
-          tmuxSession: 'cco-test',
-          tmuxWindow: 'task-agent-job-1',
-          tmuxPane: '%99',
-          resultSummary: null,
-          resultPayloadPath: null,
-          errorCode: null,
-          errorMessage: null,
-          createdAt: '2026-03-19T00:00:00.000Z',
-          updatedAt: '2026-03-19T00:00:00.000Z',
-          startedAt: null,
-          finishedAt: null,
-        },
-        tmux: {
-          sessionName: 'cco-test',
-          windowName: 'task-agent-job-1',
-          paneId: '%99',
-        },
-        artifacts: {
-          taskDir: '/tmp/demo/.cco/tasks/task-agent-job-1',
-          requestPath: '/tmp/demo/.cco/tasks/task-agent-job-1/request.json',
-          promptPath: '/tmp/demo/.cco/tasks/task-agent-job-1/prompt.md',
-          preflightPath: '/tmp/demo/.cco/tasks/task-agent-job-1/preflight.json',
-          progressPath: '/tmp/demo/.cco/tasks/task-agent-job-1/progress.ndjson',
-          agentEventsPath: '/tmp/demo/.cco/tasks/task-agent-job-1/agent-events.ndjson',
-          paneLogPath: '/tmp/demo/.cco/tasks/task-agent-job-1/pane.log',
-          statusPath: '/tmp/demo/.cco/tasks/task-agent-job-1/status.json',
-          resultPath: '/tmp/demo/.cco/tasks/task-agent-job-1/result.json',
-          handoffPath: '/tmp/demo/.cco/tasks/task-agent-job-1/handoff.json',
-          patchPath: '/tmp/demo/.cco/tasks/task-agent-job-1/patch.diff',
-          summaryPath: '/tmp/demo/.cco/tasks/task-agent-job-1/summary.md',
-        },
-        handoff: null,
-        timedOut: false,
-      }
-    },
-    getTask: () => null,
-    getTaskHandoff: () => null,
-    listTasks: () => [],
-    publishSharedContext: async () => {
-      throw new Error('not used')
-    },
-    getSharedContext: async () => ({ state: null, content: null, manifestPath: null, manifest: null }),
-    cancelTask: async () => {
-      throw new Error('not used')
-    },
-    listTmuxTargets: () => [],
-    reconcileTask: async () => {
-      throw new Error('not used')
-    },
-  })
-
-  const raw = await server.callTool('Agent', {
-    cwd: '/tmp/demo',
-    prompt: 'Run one narrow write and return a compact result only.',
-    subagent_type: 'batch-worker',
-    source_kind: 'job_worker',
-    task_type: 'write',
-  })
-  const result = JSON.parse(raw)
-
-  assert.equal(result.data.status, 'async_launched')
-  assert.equal(capturedInput.agentFacade.lineage.sourceKind, 'job_worker')
-  assert.equal(capturedInput.agentFacade.collaborationContract.sourceKind, 'job_worker')
-  assert.equal(capturedInput.agentFacade.collaborationContract.contextBudget, 'minimal')
-})
-
-test('Agent facade accepts teammate metadata and returns native-like teammate fields', async () => {
-  let capturedInput: any = null
-  const server = new ClaudeCodexOrchestratorServer({
-    dispatchTask: async (input) => {
-      capturedInput = input
-      return {
-        task: {
-          taskId: 'task-agent-team-1',
-          title: input.title,
-          instructions: input.instructions,
-          taskType: input.taskType,
-          workspaceMode: 'shared',
-          status: 'launching',
-          workspacePath: input.projectRoot,
-          blackboardVersion: 0,
-          acpxSessionName: 'task-agent-team-1',
-          tmuxSession: '(current)',
-          tmuxWindow: 'task-agent-team-1-review',
-          tmuxPane: '%31',
-          resultSummary: null,
-          resultPayloadPath: null,
-          errorCode: null,
-          errorMessage: null,
-          createdAt: '2026-03-18T00:00:00.000Z',
-          updatedAt: '2026-03-18T00:00:00.000Z',
-          startedAt: null,
-          finishedAt: null,
-        },
-        tmux: {
-          sessionName: '(current)',
-          windowName: 'task-agent-team-1-review',
-          paneId: '%31',
-          isSplitpane: true,
-        },
-        artifacts: {
-          taskDir: '/tmp/demo/.cco/tasks/task-agent-team-1',
-          requestPath: '/tmp/demo/.cco/tasks/task-agent-team-1/request.json',
-          promptPath: '/tmp/demo/.cco/tasks/task-agent-team-1/prompt.md',
-          preflightPath: '/tmp/demo/.cco/tasks/task-agent-team-1/preflight.json',
-          progressPath: '/tmp/demo/.cco/tasks/task-agent-team-1/progress.ndjson',
-          agentEventsPath: '/tmp/demo/.cco/tasks/task-agent-team-1/agent-events.ndjson',
-          paneLogPath: '/tmp/demo/.cco/tasks/task-agent-team-1/pane.log',
-          statusPath: '/tmp/demo/.cco/tasks/task-agent-team-1/status.json',
-          resultPath: '/tmp/demo/.cco/tasks/task-agent-team-1/result.json',
-          handoffPath: '/tmp/demo/.cco/tasks/task-agent-team-1/handoff.json',
-          patchPath: '/tmp/demo/.cco/tasks/task-agent-team-1/patch.diff',
-          summaryPath: '/tmp/demo/.cco/tasks/task-agent-team-1/summary.md',
-        },
-        handoff: null,
-        timedOut: false,
-      }
-    },
-    getTask: () => null,
-    getTaskHandoff: () => null,
-    listTasks: () => [],
-    publishSharedContext: async () => {
-      throw new Error('not used')
-    },
-    getSharedContext: async () => ({ state: null, content: null, manifestPath: null, manifest: null }),
-    cancelTask: async () => {
-      throw new Error('not used')
-    },
-    listTmuxTargets: () => [],
-    reconcileTask: async () => {
-      throw new Error('not used')
-    },
-  })
-
-  const raw = await server.callTool('Agent', {
-    cwd: '/tmp/demo',
-    prompt: 'Review the current patch for correctness only. Do not edit files.',
-    subagent_type: 'reviewer',
-    description: 'Review checkout patch',
-    name: 'checkout-reviewer',
-    team_name: 'checkout',
-    role_key: 'review',
-    executor: 'codex',
-    team_goal: 'Stabilize checkout with a mixed Claude and Codex team.',
-    role_brief: 'Review correctness, regressions, and missing tests only.',
-  })
-  const result = JSON.parse(raw)
-
-  assert.equal(result.data.status, 'async_launched')
-  assert.equal(result.data.name, 'checkout-reviewer')
-  assert.equal(result.data.team_name, 'checkout')
-  assert.equal(result.data.role_key, 'review')
-  assert.equal(result.data.executor, 'codex')
-  assert.equal(result.data.is_splitpane, true)
-  assert.equal(capturedInput.agentFacade.name, 'checkout-reviewer')
-  assert.equal(capturedInput.agentFacade.teamName, 'checkout')
-  assert.equal(capturedInput.agentFacade.roleKey, 'review')
-  assert.equal(capturedInput.agentFacade.executor, 'codex')
-})
-
-test('Agent facade rejects incomplete teammate routing metadata', async () => {
-  const server = new ClaudeCodexOrchestratorServer({
-    dispatchTask: async () => {
-      throw new Error('not used')
-    },
-    getTask: () => null,
-    getTaskHandoff: () => null,
-    listTasks: () => [],
-    publishSharedContext: async () => {
-      throw new Error('not used')
-    },
-    getSharedContext: async () => ({ state: null, content: null, manifestPath: null, manifest: null }),
-    cancelTask: async () => {
-      throw new Error('not used')
-    },
-    listTmuxTargets: () => [],
-    reconcileTask: async () => {
-      throw new Error('not used')
-    },
-  })
-
-  await assert.rejects(
-    () =>
-      server.callTool('Agent', {
-        cwd: '/tmp/demo',
-        prompt: 'Review the patch.',
-        team_name: 'checkout',
-      }),
-    /name is required when team_name is provided/
-  )
-})
-
-test('Agent facade routes non-codex teammates without dispatching a Codex worker', async () => {
-  let dispatchCalled = false
-  const server = new ClaudeCodexOrchestratorServer({
-    dispatchTask: async () => {
-      dispatchCalled = true
-      throw new Error('not used')
-    },
-    getTask: () => null,
-    getTaskHandoff: () => null,
-    listTasks: () => [],
-    publishSharedContext: async () => {
-      throw new Error('not used')
-    },
-    getSharedContext: async () => ({ state: null, content: null, manifestPath: null, manifest: null }),
-    cancelTask: async () => {
-      throw new Error('not used')
-    },
-    listTmuxTargets: () => [],
-    reconcileTask: async () => {
-      throw new Error('not used')
-    },
-  })
-
-  const raw = await server.callTool('Agent', {
-    cwd: '/tmp/demo',
-    prompt: 'Review the patch.',
-    name: 'checkout-reviewer',
-    team_name: 'checkout',
-    role_key: 'review',
-    executor: 'claude',
-  })
-  const result = JSON.parse(raw)
-
-  assert.equal(result.data.status, 'executor_routed')
-  assert.equal(result.data.route_target, 'claude')
-  assert.equal(result.data.executor, 'claude')
-  assert.equal(result.data.team_name, 'checkout')
-  assert.equal(result.data.name, 'checkout-reviewer')
-  assert.equal(dispatchCalled, false)
-})
+// Agent dispatch tests moved to facade.test.ts — dispatch goes through
+// the built-in Agent tool (codex-worker) → cco CLI → AgentFacade, not MCP.
 
 test('team tools expose routed teammates and mailbox messages', async () => {
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-team-tools-'))
@@ -497,16 +179,14 @@ test('team tools expose routed teammates and mailbox messages', async () => {
   })
 
   try {
-    const routed = JSON.parse(
-      await server.callTool('Agent', {
-        cwd: projectRoot,
-        prompt: 'Review the patch.',
-        name: 'checkout-reviewer',
-        team_name: 'checkout',
-        role_key: 'review',
-        executor: 'claude',
-      })
-    )
+    const routed = await server.facade.dispatch({
+      cwd: projectRoot,
+      prompt: 'Review the patch.',
+      name: 'checkout-reviewer',
+      team_name: 'checkout',
+      role_key: 'review',
+      executor: 'claude',
+    }) as any
     const context = JSON.parse(
       await server.callTool('TeamContext', {
         projectRoot,
@@ -1876,14 +1556,12 @@ test('Agent resume returns compact resume context and parent notification for te
       reconcileTask: async () => terminalTask,
     })
 
-    const resumed = JSON.parse(
-      await server.callTool('Agent', {
-        cwd: projectRoot,
-        prompt: 'Resume delegated agent',
-        resume: 'agent-resume',
-        run_in_background: true,
-      })
-    )
+    const resumed = await server.facade.dispatch({
+      cwd: projectRoot,
+      prompt: 'Resume delegated agent',
+      resume: 'agent-resume',
+      run_in_background: true,
+    }) as any
 
     assert.equal(resumed.data.status, 'completed')
     assert.equal(resumed.data.resumed, true)

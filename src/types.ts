@@ -227,6 +227,7 @@ export interface TaskRecord {
   tmuxSession: string | null
   tmuxWindow: string | null
   tmuxPane: string | null
+  workerPid: number | null
   resultSummary: string | null
   resultPayloadPath: string | null
   errorCode: string | null

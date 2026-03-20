@@ -92,3 +92,51 @@ test('pane metadata parser accepts display-message output', () => {
     paneId: '%11',
   })
 })
+
+test('planTmuxTaskLaunch with mode=none returns no tmux commands', () => {
+  const plan = planTmuxTaskLaunch({
+    projectRoot: '/tmp/project',
+    taskId: 'task-200',
+    title: 'None mode test',
+    workerCommand: 'node dist/worker-runner.js --task task-200',
+    mode: 'none',
+  })
+
+  assert.equal(plan.mode, 'none')
+  assert.equal(plan.sessionName, '(none)')
+  assert.equal(plan.windowName, '(none)')
+  assert.equal(plan.ensureSessionCommand, null)
+  assert.equal(plan.capturePaneMetadataCommand, null)
+  assert.deepEqual(plan.launchCommand, ['sh', '-c', 'node dist/worker-runner.js --task task-200'])
+})
+
+test('planTmuxTaskLaunch with splitPercent includes -l flag', () => {
+  const plan = planTmuxTaskLaunch({
+    projectRoot: '/tmp/project',
+    taskId: 'task-201',
+    title: 'Split percent test',
+    workerCommand: 'node dist/worker-runner.js --task task-201',
+    mode: 'split',
+    splitTargetPane: '%0',
+    splitPercent: 30,
+  })
+
+  assert.equal(plan.mode, 'split')
+  const cmd = plan.launchCommand
+  const lIdx = cmd.indexOf('-l')
+  assert.ok(lIdx !== -1, 'launch command should contain -l flag')
+  assert.equal(cmd[lIdx + 1], '30%')
+})
+
+test('planTmuxTaskLaunch split without splitPercent omits -l flag', () => {
+  const plan = planTmuxTaskLaunch({
+    projectRoot: '/tmp/project',
+    taskId: 'task-202',
+    workerCommand: 'node dist/worker-runner.js --task task-202',
+    mode: 'split',
+    splitTargetPane: '%0',
+  })
+
+  assert.equal(plan.mode, 'split')
+  assert.ok(!plan.launchCommand.includes('-l'), 'launch command should not contain -l flag')
+})

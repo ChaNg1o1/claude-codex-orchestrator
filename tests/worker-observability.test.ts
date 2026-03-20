@@ -1,11 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { resolveTaskArtifacts } from '../src/paths.js'
-import { WorkerEventObserver } from '../src/worker-observability.js'
+import { readWorkerStatusSnapshot, WorkerEventObserver } from '../src/worker-observability.js'
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\x1b\[[0-9;]*m/g, '')
+}
+
+function hasAnsi(text: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /\x1b\[/.test(text)
+}
 
 function createObserverFixture() {
   const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-observer-'))
@@ -237,7 +251,7 @@ test('worker observer keeps raw ndjson but renders pane output for humans', () =
     assert.equal(statusSnapshot.activeTool, null)
     assert.equal(statusSnapshot.lastActivity, 'Printed HelloWorld.')
 
-    assert.match(fixture.renderedStdout.join(''), /tool start \| read \| pid=4242/)
+    assert.match(stripAnsi(fixture.renderedStdout.join('')), /tool start \| read \| pid=4242/)
   } finally {
     rmSync(fixture.projectRoot, { recursive: true, force: true })
   }
@@ -522,5 +536,307 @@ test('worker observer emits task_notification with tool_uses in agent-events.ndj
     assert.equal(notification!.usage?.tool_uses, 1)
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('readWorkerStatusSnapshot returns valid snapshot from well-formed status.json', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cco-reader-'))
+  const statusPath = path.join(dir, 'status.json')
+
+  try {
+    const snapshot = {
+      taskId: 'task-1',
+      phase: 'running_tool',
+      status: 'running',
+      tokensUsed: 5000,
+      tokensBudget: 128000,
+      toolUses: 7,
+      activeTool: { toolCallId: 'tc-1', kind: 'read', title: 'facade.ts', processId: null },
+      lastActivity: 'read started: facade.ts',
+      recentActivity: ['read started: facade.ts'],
+      updatedAt: '2026-03-20T12:00:00.000Z',
+    }
+    writeFileSync(statusPath, JSON.stringify(snapshot), 'utf8')
+
+    const result = readWorkerStatusSnapshot(statusPath)
+    assert.ok(result)
+    assert.equal(result!.taskId, 'task-1')
+    assert.equal(result!.phase, 'running_tool')
+    assert.equal(result!.tokensUsed, 5000)
+    assert.equal(result!.toolUses, 7)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('readWorkerStatusSnapshot returns null for missing file', () => {
+  const result = readWorkerStatusSnapshot(path.join(tmpdir(), 'nonexistent-cco-status-abc.json'))
+  assert.equal(result, null)
+})
+
+test('readWorkerStatusSnapshot returns null for invalid JSON', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cco-reader-bad-'))
+  const statusPath = path.join(dir, 'status.json')
+
+  try {
+    writeFileSync(statusPath, 'not json at all', 'utf8')
+    const result = readWorkerStatusSnapshot(statusPath)
+    assert.equal(result, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('readWorkerStatusSnapshot returns null when required fields are missing', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cco-reader-partial-'))
+  const statusPath = path.join(dir, 'status.json')
+
+  try {
+    writeFileSync(statusPath, JSON.stringify({ status: 'running' }), 'utf8')
+    const result = readWorkerStatusSnapshot(statusPath)
+    assert.equal(result, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Styled output tests (pane renderer integration)
+// ---------------------------------------------------------------------------
+
+test('stdout contains ANSI codes while pane log file stays plain', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.notePhase('ensure_session', 'Ensuring acpx session')
+    fixture.observer.complete({
+      status: 'succeeded',
+      summary: 'All done.',
+    })
+
+    const stdoutJoined = fixture.renderedStdout.join('')
+    const paneLog = readFileSync(fixture.artifacts.paneLogPath, 'utf8')
+
+    // Stdout should contain ANSI escape sequences
+    assert.ok(hasAnsi(stdoutJoined), 'stdout should contain ANSI codes')
+
+    // File should NOT contain any ANSI codes
+    assert.ok(!hasAnsi(paneLog), 'pane log file should not contain ANSI codes')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('stdout contains elapsed time starting at +0m00s', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.notePhase('ensure_session', 'Ensuring session')
+    fixture.observer.complete({
+      status: 'succeeded',
+      summary: 'Done.',
+    })
+
+    const plain = stripAnsi(fixture.renderedStdout.join(''))
+    assert.match(plain, /\+0m00s/, 'should include elapsed time in stdout')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('stdout contains phase banner with dashes', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.notePhase('running', 'Session is running')
+
+    const plain = stripAnsi(fixture.renderedStdout.join(''))
+    assert.match(plain, /-- running --/, 'should contain phase banner for running')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('stdout contains completion lines on success', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.complete({
+      status: 'succeeded',
+      summary: 'Completed successfully.',
+    })
+
+    const plain = stripAnsi(fixture.renderedStdout.join(''))
+    assert.match(plain, /\u2713 succeeded/, 'should contain success icon and status')
+    assert.match(plain, /Completed successfully\./, 'should contain summary')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('stdout contains completion banner with failure icon', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.complete({
+      status: 'failed',
+      summary: 'Something broke.',
+      errorMessage: 'Connection refused',
+    })
+
+    const plain = stripAnsi(fixture.renderedStdout.join(''))
+    assert.match(plain, /\u2717 failed/, 'should contain failure icon')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('stdout header shows Codex Worker label', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+
+    const plain = stripAnsi(fixture.renderedStdout.join(''))
+    assert.match(plain, /Codex Worker/, 'styled header should contain Codex Worker')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('tool start and done have category prefixes in stdout', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-1',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call-prefix',
+            title: 'Write file',
+            kind: 'write',
+            status: 'in_progress',
+            rawInput: {},
+          },
+        },
+      })}\n`
+    )
+    fixture.observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-1',
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call-prefix',
+            status: 'completed',
+            rawOutput: { exit_code: 0, duration: { secs: 0, nanos: 10000000 } },
+          },
+        },
+      })}\n`
+    )
+
+    const plain = stripAnsi(fixture.renderedStdout.join(''))
+    // ▶ for tool_start, ✓ for tool_done_ok
+    assert.ok(plain.includes('\u25b6'), 'should have tool start prefix ▶')
+    assert.ok(plain.includes('\u2713'), 'should have tool done ok prefix ✓')
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('readWorkerStatusSnapshot coerces non-numeric tokensUsed to null', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cco-reader-coerce-'))
+  const statusPath = path.join(dir, 'status.json')
+
+  try {
+    const snapshot = {
+      taskId: 'task-coerce',
+      phase: 'running',
+      status: 'running',
+      tokensUsed: 'not-a-number',
+      tokensBudget: null,
+      toolUses: 'also-bad',
+    }
+    writeFileSync(statusPath, JSON.stringify(snapshot), 'utf8')
+
+    const result = readWorkerStatusSnapshot(statusPath)
+    assert.ok(result)
+    assert.equal(result!.taskId, 'task-coerce')
+    assert.equal(result!.tokensUsed, null)
+    assert.equal(result!.toolUses, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('worker observer implicitly resolves awaiting_permission on next tool_call', () => {
+  const fixture = createObserverFixture()
+
+  try {
+    fixture.observer.start()
+    fixture.observer.notePhase('dispatch_prompt', 'Dispatching task prompt')
+
+    // Simulate a permission request
+    fixture.observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'session/request_permission',
+        params: {
+          sessionId: 'sess-perm',
+          toolCall: {
+            toolCallId: 'call-perm',
+            title: 'Run rm -rf /tmp/test',
+          },
+        },
+      })}\n`
+    )
+
+    // Verify phase is awaiting_permission
+    const statusAfterPerm = JSON.parse(readFileSync(fixture.artifacts.statusPath, 'utf8')) as {
+      phase: string
+    }
+    assert.equal(statusAfterPerm.phase, 'awaiting_permission')
+
+    // Simulate a tool_call (implicitly resolves permission)
+    fixture.observer.handleStdout(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-perm',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call-after-perm',
+            title: 'Read file',
+            kind: 'read',
+            status: 'in_progress',
+            rawInput: {},
+          },
+        },
+      })}\n`
+    )
+
+    const statusAfterTool = JSON.parse(readFileSync(fixture.artifacts.statusPath, 'utf8')) as {
+      phase: string
+    }
+    assert.equal(statusAfterTool.phase, 'running_tool')
+
+    const paneLog = readFileSync(fixture.artifacts.paneLogPath, 'utf8')
+    assert.match(paneLog, /permission resolved \(implicit\)/)
+  } finally {
+    rmSync(fixture.projectRoot, { recursive: true, force: true })
   }
 })

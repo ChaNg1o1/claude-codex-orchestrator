@@ -1,9 +1,9 @@
 {
   "mcpServers": {
-    "claude-codex-orchestrator": {
+    "coco": {
       "command": "node",
       "args": [
-        "/ABSOLUTE/PATH/TO/claude-codex-orchestrator/dist/index.js"
+        "/ABSOLUTE/PATH/TO/coco/dist/index.js"
       ]
     }
   }

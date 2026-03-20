@@ -118,6 +118,7 @@ export interface TmuxStrategy {
   mode: TmuxLaunchMode
   splitTargetPane?: string
   splitDirection?: TmuxSplitDirection
+  splitPercent?: number
 }
 
 export class CodexOrchestratorService {
@@ -126,6 +127,7 @@ export class CodexOrchestratorService {
   private readonly sleep: (ms: number) => Promise<void>
   private readonly workerEntryPath: string
   private readonly tmuxStrategy: TmuxStrategy
+  private workerAreaPane: string | null = null
 
   constructor(deps: ServiceDeps = {}) {
     this.shellRunner = deps.shellRunner ?? runCommand
@@ -287,6 +289,7 @@ export class CodexOrchestratorService {
         sharedContextManifest,
         sharedContextManifestPath,
         shellRunner: this.shellRunner,
+        skipTmuxCheck: this.tmuxStrategy.mode === 'none',
       })
       atomicWrite(artifacts.preflightPath, `${JSON.stringify(preflight, null, 2)}\n`)
       if (!preflight.ok) {
@@ -303,17 +306,32 @@ export class CodexOrchestratorService {
         taskId,
         workerEntryPath: this.workerEntryPath,
       })
+
+      // For split mode, subsequent workers target the worker-area pane instead
+      // of Claude's pane so that all workers share a bounded region.
+      const effectiveSplitTargetPane =
+        this.tmuxStrategy.mode === 'split' && this.workerAreaPane
+          ? this.workerAreaPane
+          : this.tmuxStrategy.splitTargetPane
+      const effectiveSplitPercent =
+        this.tmuxStrategy.mode === 'split' && this.workerAreaPane
+          ? undefined
+          : this.tmuxStrategy.splitPercent
+
       const tmuxPlan = planTmuxTaskLaunch({
         projectRoot: input.projectRoot,
         taskId,
         title: input.title,
         workerCommand,
         mode: this.tmuxStrategy.mode,
-        ...(this.tmuxStrategy.splitTargetPane
-          ? { splitTargetPane: this.tmuxStrategy.splitTargetPane }
+        ...(effectiveSplitTargetPane
+          ? { splitTargetPane: effectiveSplitTargetPane }
           : {}),
         ...(this.tmuxStrategy.splitDirection
           ? { splitDirection: this.tmuxStrategy.splitDirection }
+          : {}),
+        ...(effectiveSplitPercent != null
+          ? { splitPercent: effectiveSplitPercent }
           : {}),
       })
       isSplitpane = tmuxPlan.mode === 'split'
@@ -380,6 +398,90 @@ export class CodexOrchestratorService {
         sleep: this.sleep,
       })
 
+      if (tmuxPlan.mode === 'none') {
+        // None mode: spawn worker as a detached background process
+        const child = spawn('sh', ['-c', workerCommand], {
+          detached: true,
+          stdio: 'ignore',
+        })
+        const workerPid = child.pid ?? null
+        child.on('error', (err) => {
+          try {
+            store.finalizeTask(taskId!, {
+              status: 'failed',
+              resultSummary: `Worker spawn failed: ${err.message}`,
+              errorCode: 'dispatch_failed',
+            })
+          } catch { /* already finalized */ }
+        })
+        child.unref()
+
+        const updatedTask = store.updateTask(taskId, {
+          tmuxSession: null,
+          tmuxWindow: null,
+          tmuxPane: null,
+          workerPid,
+        })
+
+        if (!isJobWorkerMetadata(effectiveAgentFacade)) {
+          recordTeamMemberLaunch({
+            projectRoot: input.projectRoot,
+            metadata: effectiveAgentFacade,
+            task: updatedTask,
+            tmux: {
+              sessionName: null,
+              windowName: null,
+              paneId: null,
+            },
+            handoffPath: artifacts.handoffPath,
+          })
+        }
+        appendAgentTaskProgressEvent({
+          artifacts,
+          task: updatedTask,
+          metadata: effectiveAgentFacade,
+          snapshot: {
+            status: input.wait ? 'running' : 'launching',
+            summary: input.wait
+              ? 'Worker launched (none mode) and the caller is waiting for completion.'
+              : 'Worker launched in the background (none mode).',
+            recentActivity: [
+              input.wait
+                ? 'Worker launched (none mode) and the caller is waiting for completion.'
+                : 'Worker launched in the background (none mode).',
+            ],
+          },
+        })
+
+        if (input.wait) {
+          const waitedTask = await this.waitForTask(input.projectRoot, taskId, input.timeoutMs ?? 30_000)
+          return {
+            task: waitedTask.task,
+            tmux: {
+              sessionName: null,
+              windowName: null,
+              paneId: null,
+              isSplitpane: false,
+            },
+            artifacts,
+            handoff: waitedTask.handoff,
+            timedOut: waitedTask.timedOut,
+          }
+        }
+
+        return {
+          task: updatedTask,
+          tmux: {
+            sessionName: null,
+            windowName: null,
+            paneId: null,
+            isSplitpane: false,
+          },
+          artifacts,
+          handoff: null,
+        }
+      }
+
       if (tmuxPlan.ensureSessionCommand) {
         await this.ensureTmuxSession(tmuxPlan.sessionName)
       }
@@ -401,6 +503,13 @@ export class CodexOrchestratorService {
       }
 
       const pane = parseTmuxPaneMetadata(paneMetadata)
+
+      // Track the first split pane as the worker area so subsequent workers
+      // subdivide within it instead of shrinking Claude's pane.
+      if (tmuxPlan.mode === 'split' && !this.workerAreaPane) {
+        this.workerAreaPane = pane.paneId
+      }
+
       const updatedTask = store.updateTask(taskId, {
         tmuxSession: pane.sessionName,
         tmuxWindow: pane.windowName,
@@ -625,6 +734,17 @@ export class CodexOrchestratorService {
         ])
 
         if (paneCheck.exitCode !== 0) {
+          // If the operator already requested cancellation, classify as cancelled
+          // instead of worker_lost so the kill path is not misreported.
+          if (task.status === 'cancel_requested') {
+            const finalized = store.finalizeTask(taskId, {
+              status: 'cancelled',
+              resultSummary: 'Worker stopped by operator',
+              errorCode: 'operator_cancel',
+            })
+            return finalized
+          }
+
           const finalized = store.finalizeTask(taskId, {
             status: 'failed',
             resultSummary: 'Worker tmux target disappeared before a result was written.',
@@ -655,6 +775,27 @@ export class CodexOrchestratorService {
         }
       }
 
+      // None mode: use PID-based liveness check when available
+      if (!task.tmuxPane && task.workerPid) {
+        try {
+          process.kill(task.workerPid, 0) // signal 0 = check existence
+          return task // still alive
+        } catch {
+          // Process gone - check if result was written
+          if (!existsSync(artifacts.handoffPath) && !existsSync(artifacts.resultPath)) {
+            return store.finalizeTask(taskId, {
+              status: 'failed',
+              resultSummary: 'Worker process exited without producing results',
+              errorCode: 'worker_lost',
+            })
+          }
+        }
+      }
+
+      // None mode without PID: no tmux target to check. The background process
+      // may still be running; we can only detect completion through the result
+      // file. If no handoff was found above, the worker is assumed alive.
+
       return task
     } finally {
       store.close()
@@ -671,7 +812,7 @@ export class CodexOrchestratorService {
         throw new Error(`Unknown task ${taskId}`)
       }
 
-      if (task.status !== 'running') {
+      if (isTerminalStatus(task.status) || task.status === 'cancel_requested') {
         return task
       }
 
@@ -729,6 +870,51 @@ export class CodexOrchestratorService {
     }
   }
 
+  async killWorkerPane(projectRoot: string, taskId: string): Promise<TaskRecord> {
+    assertProjectRoot(projectRoot)
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+
+    try {
+      const task = store.getTask(taskId)
+      if (!task) {
+        throw new Error(`Unknown task ${taskId}`)
+      }
+
+      // Transition to cancel_requested before killing so reconcile does not
+      // misclassify the disappearing pane as worker_lost.
+      if (!isTerminalStatus(task.status) && task.status !== 'cancel_requested') {
+        store.transitionTask(taskId, 'cancel_requested')
+      }
+
+      // Cancel the acpx session (same as cancelTask flow)
+      await this.shellRunner(
+        buildCancelAcpxCommand({
+          workspacePath: task.workspacePath,
+          sessionName: task.acpxSessionName,
+        })
+      )
+
+      // Kill the tmux pane if it exists
+      if (task.tmuxPane) {
+        await this.shellRunner(['tmux', 'kill-pane', '-t', task.tmuxPane])
+      }
+
+      // Finalize as cancelled so a subsequent reconcile sees a terminal state
+      const current = store.getTask(taskId)
+      if (current && !isTerminalStatus(current.status)) {
+        store.finalizeTask(taskId, {
+          status: 'cancelled',
+          resultSummary: 'Worker stopped by operator',
+          errorCode: 'operator_cancel',
+        })
+      }
+
+      return store.getTask(taskId) ?? task
+    } finally {
+      store.close()
+    }
+  }
+
   listTmuxTargets(projectRoot: string): Array<{
     taskId: string
     sessionName: string
@@ -762,36 +948,42 @@ export class CodexOrchestratorService {
     taskId: string,
     timeoutMs: number
   ): Promise<{ task: TaskRecord; handoff: TaskHandoffArtifact | null; timedOut: boolean }> {
-    const startedAt = Date.now()
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    try {
+      const startedAt = Date.now()
+      let reconcileCounter = 0
 
-    while (Date.now() - startedAt < timeoutMs) {
-      const task = this.getTask(projectRoot, taskId)
-      if (!task) {
-        throw new Error(`Unknown task ${taskId}`)
-      }
-
-      if (isTerminalStatus(task.status)) {
-        return { task, handoff: this.getTaskHandoff(projectRoot, taskId), timedOut: false }
-      }
-
-      const reconciled = await this.reconcileTask(projectRoot, taskId)
-      if (isTerminalStatus(reconciled.status)) {
-        return {
-          task: reconciled,
-          handoff: this.getTaskHandoff(projectRoot, taskId),
-          timedOut: false,
+      while (Date.now() - startedAt < timeoutMs) {
+        const task = store.getTask(taskId)
+        if (!task) {
+          throw new Error(`Unknown task ${taskId}`)
         }
+
+        if (isTerminalStatus(task.status)) {
+          return { task, handoff: this.getTaskHandoff(projectRoot, taskId), timedOut: false }
+        }
+
+        // Reconcile every 4th iteration (~1s) to detect dead workers via tmux
+        reconcileCounter++
+        if (reconcileCounter % 4 === 0) {
+          const reconciled = await this.reconcileTask(projectRoot, taskId)
+          if (isTerminalStatus(reconciled.status)) {
+            return {
+              task: reconciled,
+              handoff: this.getTaskHandoff(projectRoot, taskId),
+              timedOut: false,
+            }
+          }
+        }
+
+        await this.sleep(250)
       }
 
-      await this.sleep(250)
+      const task = await this.reconcileTask(projectRoot, taskId)
+      return { task, handoff: this.getTaskHandoff(projectRoot, taskId), timedOut: true }
+    } finally {
+      store.close()
     }
-
-    const task = await this.reconcileTask(projectRoot, taskId)
-    if (!task) {
-      throw new Error(`Unknown task ${taskId}`)
-    }
-
-    return { task, handoff: this.getTaskHandoff(projectRoot, taskId), timedOut: true }
   }
 }
 
@@ -801,7 +993,13 @@ function readTaskHandoff(input: {
   artifacts: TaskArtifacts
 }): TaskHandoffArtifact | null {
   if (existsSync(input.artifacts.handoffPath)) {
-    return JSON.parse(readFileSync(input.artifacts.handoffPath, 'utf8')) as TaskHandoffArtifact
+    let raw: unknown
+    try {
+      raw = JSON.parse(readFileSync(input.artifacts.handoffPath, 'utf8'))
+    } catch {
+      return null // treat corrupted handoff as no handoff available
+    }
+    return raw as TaskHandoffArtifact
   }
 
   if (!existsSync(input.artifacts.resultPath)) {
@@ -864,6 +1062,15 @@ function resolveDefaultTmuxStrategy(): TmuxStrategy {
   const requestedMode = process.env.CCO_TMUX_MODE?.trim() || 'auto'
   const splitDirection = process.env.CCO_TMUX_SPLIT_DIRECTION?.trim() === 'below' ? 'below' : 'right'
   const splitTargetPane = process.env.TMUX_PANE?.trim()
+  const rawPercent = process.env.CCO_TMUX_SPLIT_PERCENT?.trim()
+  const splitPercent =
+    rawPercent && /^\d+$/.test(rawPercent) && Number(rawPercent) >= 1 && Number(rawPercent) <= 99
+      ? Number(rawPercent)
+      : undefined
+
+  if (requestedMode === 'none') {
+    return { mode: 'none' }
+  }
 
   if (requestedMode === 'split') {
     if (!splitTargetPane) {
@@ -874,6 +1081,7 @@ function resolveDefaultTmuxStrategy(): TmuxStrategy {
       mode: 'split',
       splitTargetPane,
       splitDirection,
+      ...(splitPercent != null ? { splitPercent } : {}),
     }
   }
 
@@ -882,6 +1090,7 @@ function resolveDefaultTmuxStrategy(): TmuxStrategy {
       mode: 'split',
       splitTargetPane,
       splitDirection,
+      ...(splitPercent != null ? { splitPercent } : {}),
     }
   }
 
@@ -1052,8 +1261,9 @@ function restoreBlackboardLatestMirror(
   atomicWrite(latestPath, previousContent)
 }
 
-function defaultTaskId(): string {
-  return `task-${Date.now().toString(36)}`
+export function defaultTaskId(): string {
+  const random = Math.random().toString(36).slice(2, 6)
+  return `task-${Date.now().toString(36)}${random}`
 }
 
 function isTerminalStatus(status: TaskRecord['status']): boolean {

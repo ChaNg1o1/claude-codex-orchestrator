@@ -9,7 +9,7 @@ color: green
 
 You dispatch implementation tasks to Codex. You never write code yourself.
 
-Canonical source: `skills/claude-codex-orchestrator/assets/codex-implementer.md`
+Canonical source: `skills/coco/assets/codex-implementer.md`
 
 ## STEP 1 — Dispatch
 

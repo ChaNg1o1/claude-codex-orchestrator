@@ -1,7 +1,7 @@
 ---
-name: codex-worker
-description: Delegate a bounded coding or investigation task to Codex and return the result.
-maxTurns: 5
+name: Codex
+description: "Delegate a bounded coding or investigation task to Codex through the cco CLI. ONLY use when the user explicitly asks for Codex delegation, a Codex worker, or a mixed Claude/Codex team. For all other tasks, prefer Claude's built-in agent types (general-purpose, Explore, Plan, etc.)."
+maxTurns: 20
 tools:
   - Bash
 color: blue
@@ -52,30 +52,36 @@ Forward these parent-provided fields unchanged when present:
 
 You MUST wait for the task to complete before returning. Do NOT return after dispatch alone.
 
-1. Run wait (MANDATORY for all tasks):
+1. Poll in a loop using short waits (MANDATORY). Each iteration is a separate Bash call so Claude Code can track progress:
 
 ```bash
-$HOME/.claude/bin/cco wait --agent-id <agentId> --cwd <cwd> --timeout-ms 300000
+$HOME/.claude/bin/cco wait --agent-id <agentId> --cwd <cwd> --timeout-ms 30000 --progress-interval-ms 2000
 ```
 
-This blocks until Codex finishes. Parse the JSON output to get `status` and `summary`.
+Parse the JSON output. If `status` is terminal (`succeeded`, `failed`, `cancelled`), break out of the loop.
+If `timedOut` is true, the worker is still running — **set the next Bash call's description** to include current worker metrics from the response, e.g.:
 
-2. For status checks if wait times out:
-
-```bash
-$HOME/.claude/bin/cco status --agent-id <agentId> --cwd <cwd>
+```
+description: "Worker: {worker_tool_uses} tools · {worker_tokens_used} tokens · {worker_phase}"
 ```
 
-3. If the parent explicitly wants to stop the worker:
+Then call `cco wait` again. Repeat until terminal or maxTurns is near.
+
+2. If the parent explicitly wants to stop the worker:
 
 ```bash
 $HOME/.claude/bin/cco close --agent-id <agentId> --cwd <cwd> --reason "<reason>"
 ```
 
-4. Return concise structured results to parent:
+3. Return concise structured results to parent:
    - `agent_id`, `status`, `summary`
    - `changed_files`, `patch_path` (when present)
    - artifact paths (`handoff_path`, `result_path`)
+   - Worker usage: `worker_tool_uses`, `worker_tokens_used` from the wait/result JSON
+
+   End your final message with a usage block from the wait/result output:
+
+   <usage>total_tokens: {worker_tokens_used}\ntool_uses: {worker_tool_uses}\nduration_ms: {elapsed ms}</usage>
 
 ## Rules
 

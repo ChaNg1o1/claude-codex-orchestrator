@@ -39,6 +39,15 @@ export interface RunDispatchPreflightInput {
   sharedContextManifest: SharedContextManifest | null
   sharedContextManifestPath: string | null
   shellRunner: PreflightShellRunner
+  skipTmuxCheck?: boolean
+}
+
+const PREFLIGHT_HINTS: Record<string, string> = {
+  tmux: 'Install tmux (brew install tmux / apt install tmux) or set CCO_TMUX_MODE=none to skip.',
+  acpx: 'Install acpx: npm install -g acpx, or set CCO_ACPX_BIN to point to the binary.',
+  worker_entry: 'Run "npm run build" in the coco repository.',
+  git: 'Install git (brew install git / apt install git).',
+  rsync: 'Install rsync.',
 }
 
 export async function runDispatchPreflight(
@@ -46,16 +55,27 @@ export async function runDispatchPreflight(
 ): Promise<DispatchPreflightReport> {
   const checks: DispatchPreflightCheck[] = []
 
+  const [major, minor] = process.versions.node.split('.').map(Number)
+  if (major! < 22 || (major === 22 && (minor ?? 0) < 5)) {
+    checks.push({
+      id: 'node_version',
+      status: 'fail',
+      summary: `Node.js >= 22.5 required (current: ${process.version}). node:sqlite is not available in older versions.`,
+    })
+  }
+
   checks.push({
     id: 'worker_entry',
     status: existsSync(input.workerEntryPath) ? 'pass' : 'fail',
     summary: existsSync(input.workerEntryPath)
       ? 'Worker entrypoint exists.'
-      : 'Worker entrypoint is missing.',
+      : `Worker entrypoint is missing. ${PREFLIGHT_HINTS['worker_entry'] ?? ''}`.trim(),
     ...(existsSync(input.workerEntryPath) ? {} : { details: input.workerEntryPath }),
   })
 
-  checks.push(await runCommandCheck(input.shellRunner, ['tmux', '-V'], 'tmux', 'tmux is available.'))
+  if (!input.skipTmuxCheck) {
+    checks.push(await runCommandCheck(input.shellRunner, ['tmux', '-V'], 'tmux', 'tmux is available.'))
+  }
   checks.push(
     await runCommandCheck(
       input.shellRunner,
@@ -118,7 +138,20 @@ async function runCommandCheck(
   id: string,
   successSummary: string
 ): Promise<DispatchPreflightCheck> {
-  const result = await shellRunner(command)
+  const hint = PREFLIGHT_HINTS[id] ?? ''
+
+  let result: PreflightShellResult
+  try {
+    result = await shellRunner(command)
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err)
+    return {
+      id,
+      status: 'fail',
+      summary: `${id} check failed: ${message}${hint ? ` ${hint}` : ''}`,
+      details: command.join(' '),
+    }
+  }
 
   if (result.exitCode === 0) {
     return {
@@ -132,7 +165,7 @@ async function runCommandCheck(
   return {
     id,
     status: 'fail',
-    summary: `${id} check failed.`,
+    summary: `${id} check failed.${hint ? ` ${hint}` : ''}`,
     details: [command.join(' '), result.stderr, result.stdout].filter(Boolean).join('\n'),
   }
 }

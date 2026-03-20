@@ -531,7 +531,7 @@ Team runtime 目标上应包含四个持久化视图：
 **重点文件：**
 
 - `README.md`
-- `skills/claude-codex-orchestrator/SKILL.md`
+- `skills/coco/SKILL.md`
 - `examples/claude-code/codex-worker-agent.md`
 - `tests/server.test.ts`
 - `tests/prompt-builder.test.ts`

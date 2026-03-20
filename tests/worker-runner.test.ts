@@ -10,52 +10,63 @@ import { parseAcpxPromptOutput } from '../src/acpx-result.js'
 import { buildWorkerRunnerShellCommand } from '../src/worker-runner.js'
 
 test('acpx command builders use the expected codex session flow', () => {
-  assert.deepEqual(
-    buildEnsureAcpxSessionCommand({
-      workspacePath: '/tmp/demo/.cco/worktrees/task-1',
-      sessionName: 'task-1',
-    }),
-    [
-      'acpx',
-      '--cwd',
-      '/tmp/demo/.cco/worktrees/task-1',
-      'codex',
-      'sessions',
-      'ensure',
-      '--name',
-      'task-1',
-    ]
-  )
+  const original = process.env.CCO_ACPX_BIN
+  process.env.CCO_ACPX_BIN = 'acpx'
 
-  assert.deepEqual(
-    buildPromptAcpxCommand({
-      workspacePath: '/tmp/demo/.cco/worktrees/task-1',
-      sessionName: 'task-1',
-      promptPath: '/tmp/demo/.cco/tasks/task-1/prompt.md',
-    }),
-    [
-      'acpx',
-      '--cwd',
-      '/tmp/demo/.cco/worktrees/task-1',
-      '--format',
-      'json',
-      '--json-strict',
-      'codex',
-      'prompt',
-      '-s',
-      'task-1',
-      '--file',
-      '/tmp/demo/.cco/tasks/task-1/prompt.md',
-    ]
-  )
+  try {
+    assert.deepEqual(
+      buildEnsureAcpxSessionCommand({
+        workspacePath: '/tmp/demo/.cco/worktrees/task-1',
+        sessionName: 'task-1',
+      }),
+      [
+        'acpx',
+        '--cwd',
+        '/tmp/demo/.cco/worktrees/task-1',
+        'codex',
+        'sessions',
+        'ensure',
+        '--name',
+        'task-1',
+      ]
+    )
 
-  assert.deepEqual(
-    buildCancelAcpxCommand({
-      workspacePath: '/tmp/demo/.cco/worktrees/task-1',
-      sessionName: 'task-1',
-    }),
-    ['acpx', '--cwd', '/tmp/demo/.cco/worktrees/task-1', 'codex', 'cancel', '-s', 'task-1']
-  )
+    assert.deepEqual(
+      buildPromptAcpxCommand({
+        workspacePath: '/tmp/demo/.cco/worktrees/task-1',
+        sessionName: 'task-1',
+        promptPath: '/tmp/demo/.cco/tasks/task-1/prompt.md',
+      }),
+      [
+        'acpx',
+        '--cwd',
+        '/tmp/demo/.cco/worktrees/task-1',
+        '--format',
+        'json',
+        '--json-strict',
+        'codex',
+        'prompt',
+        '-s',
+        'task-1',
+        '--file',
+        '/tmp/demo/.cco/tasks/task-1/prompt.md',
+      ]
+    )
+
+    assert.deepEqual(
+      buildCancelAcpxCommand({
+        workspacePath: '/tmp/demo/.cco/worktrees/task-1',
+        sessionName: 'task-1',
+      }),
+      ['acpx', '--cwd', '/tmp/demo/.cco/worktrees/task-1', 'codex', 'cancel', '-s', 'task-1']
+    )
+  } finally {
+    if (original === undefined) {
+      delete process.env.CCO_ACPX_BIN
+    } else {
+      process.env.CCO_ACPX_BIN = original
+    }
+  }
 })
 
 test('worker runner shell command is deterministic and shell-escaped', () => {
@@ -146,4 +157,12 @@ test('acpx prompt output parser extracts the last structured worker result', () 
       },
     ],
   })
+})
+
+test('TaskTransitionError is exported and can be used to detect CAS conflicts', async () => {
+  const { TaskTransitionError } = await import('../src/store.js')
+  const err = new TaskTransitionError('Cannot transition task from running to running')
+  assert.equal(err.name, 'TaskTransitionError')
+  assert.ok(err instanceof Error)
+  assert.ok(err instanceof TaskTransitionError)
 })

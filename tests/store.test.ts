@@ -255,3 +255,53 @@ test('blackboard finalization rejects stale reserved versions', () => {
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('ensureColumn rejects invalid identifiers to prevent SQL injection', () => {
+  const { directory, store } = createTempStore()
+
+  try {
+    // Access ensureColumn via a private-method call pattern
+    // The method is private, but we can verify the validation indirectly:
+    // TaskStore constructor calls ensureColumn('blackboard_state', 'next_version', ...)
+    // which succeeds with valid identifiers. Invalid identifiers should throw.
+    const badStore = store as unknown as { ensureColumn(t: string, c: string, d: string): void }
+    assert.throws(
+      () => badStore.ensureColumn('tasks; DROP TABLE tasks', 'status', 'text'),
+      /Invalid identifier/
+    )
+    assert.throws(
+      () => badStore.ensureColumn('tasks', 'col; --', 'text'),
+      /Invalid identifier/
+    )
+    // Valid identifiers should not throw
+    badStore.ensureColumn('tasks', 'status', 'text')
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('cancel_requested transition is allowed from launching status', () => {
+  const { directory, store } = createTempStore()
+
+  try {
+    store.createTask({
+      taskId: 'task-cancel-launch',
+      title: 'Cancel during launch',
+      instructions: 'Task that gets cancelled while still launching.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: '/tmp/demo-repo',
+      blackboardVersion: 0,
+      acpxSessionName: 'task-cancel-launch',
+    })
+
+    store.transitionTask('task-cancel-launch', 'launching')
+    const cancelled = store.transitionTask('task-cancel-launch', 'cancel_requested')
+
+    assert.equal(cancelled.status, 'cancel_requested')
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

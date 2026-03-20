@@ -1,10 +1,13 @@
 {
-  "name": "claude-codex-orchestrator",
+  "name": "coco",
   "version": "0.1.0",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "private": true,
   "type": "module",
   "bin": {
-    "claude-codex-orchestrator": "./dist/index.js",
+    "coco": "./dist/index.js",
     "cco": "./dist/cli.js"
   },
   "scripts": {
@@ -13,7 +16,7 @@
     "benchmark": "tsx scripts/benchmark.ts",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "install:claude-skill": "node skills/claude-codex-orchestrator/scripts/install.mjs"
+    "install:claude-skill": "node skills/coco/scripts/install.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

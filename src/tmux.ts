@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 
 import type { PrepareCommand } from './types.js'
 
-export type TmuxLaunchMode = 'window' | 'split'
+export type TmuxLaunchMode = 'window' | 'split' | 'none'
 export type TmuxSplitDirection = 'right' | 'below'
 
 export interface TmuxLaunchPlan {
@@ -22,6 +22,7 @@ export interface PlanTmuxTaskLaunchInput {
   mode?: TmuxLaunchMode
   splitTargetPane?: string
   splitDirection?: TmuxSplitDirection
+  splitPercent?: number
 }
 
 export interface TmuxPaneMetadata {
@@ -52,12 +53,25 @@ export function deriveTaskWindowName(taskId: string, title?: string): string {
 }
 
 export function planTmuxTaskLaunch(input: PlanTmuxTaskLaunchInput): TmuxLaunchPlan {
+  if (input.mode === 'none') {
+    return {
+      mode: 'none',
+      sessionName: '(none)',
+      windowName: '(none)',
+      ensureSessionCommand: null,
+      launchCommand: ['sh', '-c', input.workerCommand],
+      capturePaneMetadataCommand: null,
+    }
+  }
+
   if (input.mode === 'split') {
     if (!input.splitTargetPane) {
       throw new Error('splitTargetPane is required when launch mode is split')
     }
 
     const splitFlag = input.splitDirection === 'below' ? null : '-h'
+    const sizeArgs: string[] =
+      input.splitPercent != null ? ['-l', `${input.splitPercent}%`] : []
 
     return {
       mode: 'split',
@@ -74,6 +88,7 @@ export function planTmuxTaskLaunch(input: PlanTmuxTaskLaunchInput): TmuxLaunchPl
         '-t',
         input.splitTargetPane,
         ...(splitFlag ? [splitFlag] : []),
+        ...sizeArgs,
         input.workerCommand,
       ],
       capturePaneMetadataCommand: null,

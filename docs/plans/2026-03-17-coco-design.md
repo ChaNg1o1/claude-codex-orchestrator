@@ -1,4 +1,4 @@
-# Claude Codex Orchestrator Design
+# coco Design
 
 ## Goal
 

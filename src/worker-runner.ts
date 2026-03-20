@@ -10,6 +10,7 @@ import { readAgentFacadeMetadata } from './agent-facade.js'
 import { resolveSharedSkillsVersionManifestPath, resolveStateDbPath, resolveTaskArtifacts } from './paths.js'
 import { buildTaskHandoffArtifact, normalizeTaskResultPayload } from './result-handoff.js'
 import { TaskStore } from './store.js'
+import { TaskTransitionError } from './store.js'
 import { recordTeamTaskCompletion } from './team-runtime.js'
 import type { TaskResultPayload } from './types.js'
 import { WorkerEventObserver } from './worker-observability.js'
@@ -58,8 +59,14 @@ async function main(): Promise<void> {
       throw new Error(`Unknown task ${parsed.taskId}`)
     }
 
-    if (task.status === 'launching') {
+    try {
       store.transitionTask(parsed.taskId, 'running')
+    } catch (err) {
+      if (err instanceof TaskTransitionError) {
+        console.error(`Task ${parsed.taskId} already claimed (status: ${task.status}), exiting.`)
+        return
+      }
+      throw err
     }
 
     mkdirSync(artifacts.taskDir, { recursive: true })
@@ -76,13 +83,16 @@ async function main(): Promise<void> {
     observer.start()
     observer.notePhase('ensure_session', 'Ensuring acpx session')
 
-    await runStreamingCommand(
+    const ensureResult = await runStreamingCommand(
       buildEnsureAcpxSessionCommand({
         workspacePath: task.workspacePath,
         sessionName: task.acpxSessionName,
       }),
       observer
     )
+    if (ensureResult.exitCode !== 0) {
+      throw new Error(`ensureAcpxSession failed (exit ${ensureResult.exitCode}): ${ensureResult.stderr}`)
+    }
 
     observer.notePhase('dispatch_prompt', 'Dispatching task prompt to Codex')
     const promptRun = await runStreamingCommand(
@@ -100,7 +110,7 @@ async function main(): Promise<void> {
 
     const result = ensureResultPayload(artifacts.resultPath, {
       ...buildPromptFallback(parsedPromptOutput, promptRun.stderr, promptRun.exitCode),
-      ...(parsedResultCandidate ?? {}),
+      ...sanitizeStructuredResult(parsedResultCandidate),
     })
     const detectedChangedFiles = await collectChangedFiles(task.workspacePath)
 
@@ -122,11 +132,10 @@ async function main(): Promise<void> {
       metadata: nativeAgent,
     })
 
-    observer.complete({
-      status: handoff.outcome.status,
-      summary: handoff.outcome.summary,
-      ...(handoff.outcome.errorMessage ? { errorMessage: handoff.outcome.errorMessage } : {}),
-    })
+    // C1: Write handoff artifacts before finalizing task state so that
+    // consumers who observe the terminal status can always read handoff.json.
+    atomicWrite(artifacts.handoffPath, `${JSON.stringify(handoff, null, 2)}\n`)
+    atomicWrite(artifacts.summaryPath, `${handoff.outcome.summary}\n`)
 
     const finalized = store.finalizeTask(parsed.taskId, {
       status: handoff.outcome.status,
@@ -135,17 +144,29 @@ async function main(): Promise<void> {
       errorCode: handoff.outcome.errorCode ?? undefined,
       errorMessage: handoff.outcome.errorMessage ?? undefined,
     })
-    atomicWrite(artifacts.handoffPath, `${JSON.stringify(handoff, null, 2)}\n`)
-    atomicWrite(artifacts.summaryPath, `${handoff.outcome.summary}\n`)
-    if (nativeAgent && nativeAgent.lineage.sourceKind !== 'job_worker') {
-      recordTeamTaskCompletion({
-        projectRoot: parsed.projectRoot,
-        metadata: nativeAgent,
-        task: finalized,
-        handoff,
+
+    try {
+      observer.complete({
+        status: handoff.outcome.status,
         summary: handoff.outcome.summary,
-        status: finalized.status,
+        ...(handoff.outcome.errorMessage ? { errorMessage: handoff.outcome.errorMessage } : {}),
       })
+    } catch (e) {
+      console.error('observer.complete failed (non-fatal):', e)
+    }
+    try {
+      if (nativeAgent && nativeAgent.lineage.sourceKind !== 'job_worker') {
+        recordTeamTaskCompletion({
+          projectRoot: parsed.projectRoot,
+          metadata: nativeAgent,
+          task: finalized,
+          handoff,
+          summary: handoff.outcome.summary,
+          status: finalized.status,
+        })
+      }
+    } catch (e) {
+      console.error('recordTeamTaskCompletion failed (non-fatal):', e)
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -176,11 +197,15 @@ async function main(): Promise<void> {
     } else {
       atomicWrite(artifacts.summaryPath, 'Worker runner failed before task completion.\n')
     }
-    observer?.complete({
-      status: 'failed',
-      summary: 'Worker runner failed before task completion.',
-      errorMessage: message,
-    })
+    try {
+      observer?.complete({
+        status: 'failed',
+        summary: 'Worker runner failed before task completion.',
+        errorMessage: message,
+      })
+    } catch (e) {
+      console.error('observer.complete failed (non-fatal):', e)
+    }
     try {
       const finalized = store.finalizeTask(parsed.taskId, {
         status: 'failed',
@@ -202,6 +227,7 @@ async function main(): Promise<void> {
     } catch {
       // Preserve the original error path; the task may already be terminal.
     }
+    // Re-throw to signal process exit code = 1 (store is already finalized)
     throw error
   } finally {
     store.close()
@@ -229,6 +255,8 @@ function parseArgs(argv: string[]): { projectRoot: string; taskId: string } {
   }
 }
 
+const MAX_STDOUT_BUFFER = 2 * 1024 * 1024 // 2 MB
+
 async function runStreamingCommand(
   command: string[],
   observer: WorkerEventObserver
@@ -243,23 +271,43 @@ async function runStreamingCommand(
       stdio: 'pipe',
     })
 
+    const onSignal = (signal: NodeJS.Signals) => { child.kill(signal) }
+    process.on('SIGTERM', onSignal)
+    process.on('SIGINT', onSignal)
+
     let stdout = ''
     let stderr = ''
 
     child.stdout.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString()
-      stdout += text
+      if (stdout.length < MAX_STDOUT_BUFFER) {
+        stdout += text
+        if (stdout.length > MAX_STDOUT_BUFFER) {
+          stdout = stdout.slice(-MAX_STDOUT_BUFFER)
+        }
+      }
       observer.handleStdout(text)
     })
 
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString()
-      stderr += text
+      if (stderr.length < MAX_STDOUT_BUFFER) {
+        stderr += text
+        if (stderr.length > MAX_STDOUT_BUFFER) {
+          stderr = stderr.slice(-MAX_STDOUT_BUFFER)
+        }
+      }
       observer.handleStderr(text)
     })
 
-    child.on('error', reject)
+    const cleanup = () => {
+      process.removeListener('SIGTERM', onSignal)
+      process.removeListener('SIGINT', onSignal)
+    }
+
+    child.on('error', (err) => { cleanup(); reject(err) })
     child.on('close', (code: number | null) => {
+      cleanup()
       observer.flushPending()
       resolve({
         exitCode: code ?? 1,
@@ -284,7 +332,7 @@ function buildPromptFallback(
 
   if (parsedOutput.stopReason === 'cancelled' || parsedOutput.permissionOutcome === 'abort') {
     return {
-      status: 'failed',
+      status: 'cancelled',
       summary: 'Codex task was cancelled before returning a structured result.',
       errorCode: 'acpx_prompt_cancelled',
       errorMessage: stderr || 'acpx prompt command was cancelled',
@@ -304,7 +352,11 @@ function ensureResultPayload(
   fallback: TaskResultPayload
 ): TaskResultPayload {
   if (existsSync(resultPath)) {
-    return normalizeTaskResultPayload(JSON.parse(readFileSync(resultPath, 'utf8')), fallback)
+    try {
+      return normalizeTaskResultPayload(JSON.parse(readFileSync(resultPath, 'utf8')), fallback)
+    } catch {
+      // Corrupt or unreadable result.json — fall through to fallback
+    }
   }
 
   const normalized = normalizeTaskResultPayload(fallback, fallback)
@@ -313,9 +365,16 @@ function ensureResultPayload(
 }
 
 async function writePatchIfChanged(workspacePath: string, patchPath: string): Promise<void> {
-  const patch = await runBufferedCommand('git', ['-C', workspacePath, 'diff', '--binary', 'HEAD', '--'])
-  if (patch.exitCode === 0 && patch.stdout.trim()) {
-    atomicWrite(patchPath, patch.stdout)
+  // Stage untracked files with --intent-to-add so git diff includes them
+  await runBufferedCommand('git', ['-C', workspacePath, 'add', '--intent-to-add', '.'])
+  try {
+    const patch = await runBufferedCommand('git', ['-C', workspacePath, 'diff', '--binary', 'HEAD', '--'])
+    if (patch.exitCode === 0 && patch.stdout.trim()) {
+      atomicWrite(patchPath, patch.stdout)
+    }
+  } finally {
+    // Reset index to avoid leaving staged state behind
+    await runBufferedCommand('git', ['-C', workspacePath, 'reset'])
   }
 }
 
@@ -414,8 +473,24 @@ function shellEscape(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
 }
 
+function sanitizeStructuredResult(candidate: Record<string, unknown> | null): Record<string, unknown> {
+  if (!candidate) return {}
+
+  const sanitized: Record<string, unknown> = { ...candidate }
+
+  // Guard string-typed fields against non-string overrides from Codex output.
+  // Codex may return summary/errorCode/errorMessage as arrays or objects.
+  for (const key of ['summary', 'errorCode', 'errorMessage', 'status'] as const) {
+    if (key in sanitized && typeof sanitized[key] !== 'string') {
+      delete sanitized[key]
+    }
+  }
+
+  return sanitized
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object'
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
