@@ -447,6 +447,51 @@ export class ClaudeCodexOrchestratorServer {
       handler: (input) => this.facade.reconcileTask(input.projectRoot, input.taskId),
     })
 
+    // -- Category A2: Approval control plane tools ----------------------------
+
+    this.registerTool({
+      name: 'approval_list',
+      description: 'List pending approval requests, optionally filtered by taskId.',
+      inputSchema: z.object({
+        projectRoot: z.string().optional(),
+        cwd: z.string().optional(),
+        taskId: z.string().optional(),
+      }),
+      inputSchemaJson: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          projectRoot: { type: 'string' },
+          cwd: { type: 'string' },
+          taskId: { type: 'string' },
+        },
+      },
+      handler: async (input) => this.facade.listApprovals(input),
+    })
+
+    this.registerTool({
+      name: 'approval_resolve',
+      description: 'Resolve a pending approval request by approving or denying it.',
+      inputSchema: z.object({
+        projectRoot: z.string().optional(),
+        cwd: z.string().optional(),
+        approvalId: z.string(),
+        resolution: z.enum(['approved', 'denied']),
+      }),
+      inputSchemaJson: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['approvalId', 'resolution'],
+        properties: {
+          projectRoot: { type: 'string' },
+          cwd: { type: 'string' },
+          approvalId: { type: 'string' },
+          resolution: { type: 'string', enum: ['approved', 'denied'] },
+        },
+      },
+      handler: async (input) => this.facade.resolveApproval(input),
+    })
+
     // -- Category B: Agent lifecycle tools ------------------------------------
     // NOTE: The `Agent` dispatch tool is intentionally NOT registered here.
     // Codex dispatch goes through Claude Code's built-in Agent tool

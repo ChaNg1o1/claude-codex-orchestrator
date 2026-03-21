@@ -11,6 +11,7 @@ import {
   readAgentFacadeMetadata,
   readAgentLifecycleEvents,
 } from './agent-facade.js'
+import { ApprovalBroker, type ApprovalRequest, type ApprovalResolution } from './approval-broker.js'
 import { resolveTaskArtifacts, resolveTaskClosePath } from './paths.js'
 import { loadRoleRoutingConfig, resolveRoleExecutor } from './role-routing.js'
 import { CodexOrchestratorService, type DispatchTaskInput, type PublishedSharedContext } from './service.js'
@@ -195,6 +196,8 @@ const sendMessageSchemaForFacade = z.object({
 // ---------------------------------------------------------------------------
 
 export class AgentFacade {
+  readonly approvalBroker = new ApprovalBroker()
+
   constructor(private readonly service: ServiceLike = new CodexOrchestratorService()) {}
 
   // -- Agent lifecycle -------------------------------------------------------
@@ -692,6 +695,24 @@ export class AgentFacade {
 
   async reconcileTask(projectRoot: string, taskId: string): Promise<TaskRecord> {
     return this.service.reconcileTask(projectRoot, taskId)
+  }
+
+  // -- Approval control plane --------------------------------------------------
+
+  listApprovals(input: { cwd?: string | undefined; projectRoot?: string | undefined; taskId?: string | undefined }): { data: ApprovalRequest[] } {
+    const taskId = input.taskId
+    return { data: this.approvalBroker.listPending(taskId) }
+  }
+
+  resolveApproval(input: {
+    cwd?: string | undefined
+    projectRoot?: string | undefined
+    approvalId: string
+    resolution: ApprovalResolution
+  }): { data: ApprovalRequest } {
+    const projectRoot = this.resolveAgentProjectRoot(input)
+    const resolved = this.approvalBroker.resolve(projectRoot, input.approvalId, input.resolution)
+    return { data: resolved }
   }
 
   // -- CLI wrapper methods for positional-arg service pass-throughs -----------

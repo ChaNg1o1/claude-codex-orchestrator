@@ -28,6 +28,9 @@ test('server lists the expected MCP tools', () => {
     reconcileTask: async () => {
       throw new Error('not used')
     },
+    killWorkerPane: async () => {
+      throw new Error('not used')
+    },
   })
 
   const toolNames = server.listTools().map((tool) => tool.name).sort()
@@ -41,6 +44,8 @@ test('server lists the expected MCP tools', () => {
     'SendMessage',
     'TeamContext',
     'TeammateMailbox',
+    'approval_list',
+    'approval_resolve',
     'cancel_codex_task',
     'dispatch_codex_task',
     'get_codex_task',
