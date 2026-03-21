@@ -170,12 +170,16 @@ async function main(): Promise<void> {
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    const result = ensureResultPayload(artifacts.resultPath, {
+    // Force-overwrite result.json with failed status regardless of what's on disk.
+    // ensureResultPayload would read an already-written successful result.json,
+    // leading to a succeeded handoff while the store is finalized as failed.
+    const result: TaskResultPayload = {
       status: 'failed',
       summary: 'Worker runner failed before task completion.',
       errorCode: 'worker_runner_failed',
       errorMessage: message,
-    })
+    }
+    atomicWrite(artifacts.resultPath, JSON.stringify(result, null, 2))
     const handoff = task
       ? buildTaskHandoffArtifact({
           task,
@@ -280,22 +284,18 @@ async function runStreamingCommand(
 
     child.stdout.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString()
-      if (stdout.length < MAX_STDOUT_BUFFER) {
-        stdout += text
-        if (stdout.length > MAX_STDOUT_BUFFER) {
-          stdout = stdout.slice(-MAX_STDOUT_BUFFER)
-        }
+      stdout += text
+      if (stdout.length > MAX_STDOUT_BUFFER) {
+        stdout = stdout.slice(-MAX_STDOUT_BUFFER)
       }
       observer.handleStdout(text)
     })
 
     child.stderr.on('data', (chunk: Buffer | string) => {
       const text = chunk.toString()
-      if (stderr.length < MAX_STDOUT_BUFFER) {
-        stderr += text
-        if (stderr.length > MAX_STDOUT_BUFFER) {
-          stderr = stderr.slice(-MAX_STDOUT_BUFFER)
-        }
+      stderr += text
+      if (stderr.length > MAX_STDOUT_BUFFER) {
+        stderr = stderr.slice(-MAX_STDOUT_BUFFER)
       }
       observer.handleStderr(text)
     })
@@ -323,19 +323,21 @@ function buildPromptFallback(
   stderr: string,
   exitCode: number
 ): TaskResultPayload {
-  if (exitCode === 0) {
-    return {
-      status: 'succeeded',
-      summary: 'Codex task finished without an explicit structured result; generated fallback summary.',
-    }
-  }
-
+  // Check cancellation signals before exit code — a cancelled prompt with
+  // exit code 0 must not be misreported as succeeded.
   if (parsedOutput.stopReason === 'cancelled' || parsedOutput.permissionOutcome === 'abort') {
     return {
       status: 'cancelled',
       summary: 'Codex task was cancelled before returning a structured result.',
       errorCode: 'acpx_prompt_cancelled',
       errorMessage: stderr || 'acpx prompt command was cancelled',
+    }
+  }
+
+  if (exitCode === 0) {
+    return {
+      status: 'succeeded',
+      summary: 'Codex task finished without an explicit structured result; generated fallback summary.',
     }
   }
 

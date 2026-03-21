@@ -139,6 +139,7 @@ export interface AgentCloseInput {
 
 export interface TeamContextInput {
   team_name: string
+  teamName?: string | undefined
   context_budget?: ContextBudgetPolicy | undefined
   cwd?: string | undefined
   projectRoot?: string | undefined
@@ -387,7 +388,14 @@ export class AgentFacade {
 
     if (existingCloseRecord) {
       const currentTask = this.service.getTask(projectRoot, resolved.task.taskId) ?? resolved.task
-      return this.buildAgentStatusPayload(projectRoot, resolved.metadata, currentTask, resolved.artifacts, {
+      if (this.isTerminalTaskStatus(currentTask.status)) {
+        return this.buildAgentStatusPayload(projectRoot, resolved.metadata, currentTask, resolved.artifacts, {
+          closeRecord: existingCloseRecord,
+        })
+      }
+      // Task is still non-terminal despite a prior close attempt — retry cancellation
+      const retried = await this.service.cancelTask(projectRoot, resolved.task.taskId)
+      return this.buildAgentStatusPayload(projectRoot, resolved.metadata, retried, resolved.artifacts, {
         closeRecord: existingCloseRecord,
       })
     }
@@ -573,7 +581,7 @@ export class AgentFacade {
 
   async sendMessage(input: SendMessageInput): Promise<unknown> {
     const projectRoot = this.resolveAgentProjectRoot(input)
-    const teamName = input.team_name ?? (input as unknown as Record<string, unknown>).teamName as string | undefined
+    const teamName = input.team_name ?? input.teamName
     if (!teamName) {
       throw new Error('team_name is required')
     }
@@ -835,7 +843,7 @@ export class AgentFacade {
     return {
       task,
       handoff: this.service.getTaskHandoff(projectRoot, taskId),
-      timedOut: true,
+      timedOut: !this.isTerminalTaskStatus(task.status),
     }
   }
 
@@ -1143,7 +1151,7 @@ export class AgentFacade {
     closeRecord: AgentCloseRecord | null
   ): Record<string, unknown> {
     const closeRequested = closeRecord !== null
-    const closed = closeRequested && this.isTerminalTaskStatus(task.status)
+    const closed = closeRequested && task.status === 'cancelled'
     const closeReason = closed ? 'explicit_close' : null
 
     return {

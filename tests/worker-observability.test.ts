@@ -765,6 +765,7 @@ test('readWorkerStatusSnapshot coerces non-numeric tokensUsed to null', () => {
       taskId: 'task-coerce',
       phase: 'running',
       status: 'running',
+      updatedAt: new Date().toISOString(),
       tokensUsed: 'not-a-number',
       tokensBudget: null,
       toolUses: 'also-bad',

@@ -186,8 +186,10 @@ function flagsToCamelCase(flags: Record<string, string>): Record<string, unknown
         ? true
         : value === 'false'
           ? false
-          : NUMERIC_FLAGS.has(camel) && /^\d+$/.test(value)
-            ? Number(value)
+          : NUMERIC_FLAGS.has(camel)
+            ? (/^\d+$/.test(value)
+                ? Number(value)
+                : (() => { throw new Error(`Flag --${key} requires a numeric value, got: ${value}`) })())
             : value
     result[camel] = parsed
     if (snake !== camel) {
@@ -244,7 +246,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2)
 
   // No subcommand at all → show generic help
-  if (argv.length === 0) {
+  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
     printHelp()
     process.exit(0)
   }

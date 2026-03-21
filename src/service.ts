@@ -309,6 +309,15 @@ export class CodexOrchestratorService {
 
       // For split mode, subsequent workers target the worker-area pane instead
       // of Claude's pane so that all workers share a bounded region.
+      // Validate the cached pane is still alive before reuse.
+      if (this.tmuxStrategy.mode === 'split' && this.workerAreaPane) {
+        const check = await this.shellRunner([
+          'tmux', 'display-message', '-p', '-t', this.workerAreaPane, '#{pane_id}',
+        ])
+        if (check.exitCode !== 0) {
+          this.workerAreaPane = null
+        }
+      }
       const effectiveSplitTargetPane =
         this.tmuxStrategy.mode === 'split' && this.workerAreaPane
           ? this.workerAreaPane
@@ -406,12 +415,19 @@ export class CodexOrchestratorService {
         })
         const workerPid = child.pid ?? null
         child.on('error', (err) => {
+          // Open a fresh store — the outer `store` is closed in the finally block
+          // and this callback may fire asynchronously after the function returns.
           try {
-            store.finalizeTask(taskId!, {
-              status: 'failed',
-              resultSummary: `Worker spawn failed: ${err.message}`,
-              errorCode: 'dispatch_failed',
-            })
+            const errorStore = new TaskStore(resolveStateDbPath(input.projectRoot))
+            try {
+              errorStore.finalizeTask(taskId!, {
+                status: 'failed',
+                resultSummary: `Worker spawn failed: ${err.message}`,
+                errorCode: 'dispatch_failed',
+              })
+            } finally {
+              errorStore.close()
+            }
           } catch { /* already finalized */ }
         })
         child.unref()
@@ -723,7 +739,58 @@ export class CodexOrchestratorService {
         return finalized
       }
 
-      if (task.tmuxSession && task.tmuxWindow) {
+      // Check pane liveness — prefer task.tmuxPane (split pane ID) over the
+      // coarse session:window target which survives even if the worker pane died.
+      if (task.tmuxPane) {
+        const paneCheck = await this.shellRunner([
+          'tmux',
+          'display-message',
+          '-p',
+          '-t',
+          task.tmuxPane,
+          '#{pane_id}',
+        ])
+
+        if (paneCheck.exitCode !== 0) {
+          if (task.status === 'cancel_requested') {
+            const finalized = store.finalizeTask(taskId, {
+              status: 'cancelled',
+              resultSummary: 'Worker stopped by operator',
+              errorCode: 'operator_cancel',
+            })
+            return finalized
+          }
+
+          const finalized = store.finalizeTask(taskId, {
+            status: 'failed',
+            resultSummary: 'Worker tmux target disappeared before a result was written.',
+            errorCode: 'worker_lost',
+            errorMessage: paneCheck.stderr || 'tmux target missing',
+          })
+          if (metadata && !isJobWorkerMetadata(metadata)) {
+            recordTeamTaskCompletion({
+              projectRoot,
+              metadata,
+              task: finalized,
+              handoff: null,
+              summary: 'Worker tmux target disappeared before a result was written.',
+              status: finalized.status,
+            })
+            appendAgentTaskNotificationEvent({
+              artifacts,
+              task: finalized,
+              metadata,
+              notification: {
+                status: 'failed',
+                summary: 'Worker tmux target disappeared before a result was written.',
+                outputFile: artifacts.handoffPath,
+              },
+            })
+          }
+          return finalized
+        }
+      } else if (task.tmuxSession && task.tmuxWindow) {
+        // Fallback for legacy tasks without paneId
         const paneCheck = await this.shellRunner([
           'tmux',
           'display-message',
@@ -734,8 +801,6 @@ export class CodexOrchestratorService {
         ])
 
         if (paneCheck.exitCode !== 0) {
-          // If the operator already requested cancellation, classify as cancelled
-          // instead of worker_lost so the kill path is not misreported.
           if (task.status === 'cancel_requested') {
             const finalized = store.finalizeTask(taskId, {
               status: 'cancelled',
@@ -887,7 +952,7 @@ export class CodexOrchestratorService {
       }
 
       // Cancel the acpx session (same as cancelTask flow)
-      await this.shellRunner(
+      const cancelResult = await this.shellRunner(
         buildCancelAcpxCommand({
           workspacePath: task.workspacePath,
           sessionName: task.acpxSessionName,
@@ -895,18 +960,44 @@ export class CodexOrchestratorService {
       )
 
       // Kill the tmux pane if it exists
+      let killResult: CommandResult | null = null
       if (task.tmuxPane) {
-        await this.shellRunner(['tmux', 'kill-pane', '-t', task.tmuxPane])
+        killResult = await this.shellRunner(['tmux', 'kill-pane', '-t', task.tmuxPane])
       }
 
-      // Finalize as cancelled so a subsequent reconcile sees a terminal state
+      // Only finalize as cancelled when at least one command succeeded or pane is gone
       const current = store.getTask(taskId)
       if (current && !isTerminalStatus(current.status)) {
-        store.finalizeTask(taskId, {
-          status: 'cancelled',
-          resultSummary: 'Worker stopped by operator',
-          errorCode: 'operator_cancel',
-        })
+        const cancelOk = cancelResult.exitCode === 0
+        const killOk = !task.tmuxPane || (killResult !== null && killResult.exitCode === 0)
+
+        if (cancelOk || killOk) {
+          const finalized = store.finalizeTask(taskId, {
+            status: 'cancelled',
+            resultSummary: 'Worker stopped by operator',
+            errorCode: 'operator_cancel',
+          })
+          // Record team completion / mailbox notification (was previously skipped)
+          const artifacts = resolveTaskArtifacts(projectRoot, taskId)
+          const metadata = readAgentFacadeMetadata(artifacts.requestPath)
+          if (metadata && !isJobWorkerMetadata(metadata)) {
+            recordTeamTaskCompletion({
+              projectRoot,
+              metadata,
+              task: finalized,
+              handoff: null,
+              summary: 'Worker stopped by operator',
+              status: finalized.status,
+            })
+          }
+        } else {
+          // Both failed — task might still be running
+          store.finalizeTask(taskId, {
+            status: 'failed',
+            resultSummary: 'Cancel/kill commands failed; worker may still be running.',
+            errorCode: 'operator_cancel_failed',
+          })
+        }
       }
 
       return store.getTask(taskId) ?? task
@@ -980,7 +1071,7 @@ export class CodexOrchestratorService {
       }
 
       const task = await this.reconcileTask(projectRoot, taskId)
-      return { task, handoff: this.getTaskHandoff(projectRoot, taskId), timedOut: true }
+      return { task, handoff: this.getTaskHandoff(projectRoot, taskId), timedOut: !isTerminalStatus(task.status) }
     } finally {
       store.close()
     }
@@ -1010,7 +1101,14 @@ function readTaskHandoff(input: {
     return null
   }
 
-  const fallback = normalizeTaskResultPayload(JSON.parse(readFileSync(input.artifacts.resultPath, 'utf8')), {
+  let rawResult: unknown
+  try {
+    rawResult = JSON.parse(readFileSync(input.artifacts.resultPath, 'utf8'))
+  } catch {
+    return null // treat corrupted result.json as no handoff available
+  }
+
+  const fallback = normalizeTaskResultPayload(rawResult, {
     status: 'failed',
     summary: 'Recovered a raw result payload without a normalized handoff artifact.',
   })
@@ -1074,7 +1172,10 @@ function resolveDefaultTmuxStrategy(): TmuxStrategy {
 
   if (requestedMode === 'split') {
     if (!splitTargetPane) {
-      throw new Error('CCO_TMUX_MODE=split requires TMUX_PANE to be set')
+      // Defer failure to dispatch time — non-dispatch commands (status, result, etc.)
+      // should not crash just because TMUX_PANE is unset.
+      console.error('Warning: CCO_TMUX_MODE=split requires TMUX_PANE; falling back to none')
+      return { mode: 'none' }
     }
 
     return {

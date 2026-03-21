@@ -89,6 +89,9 @@ export function readWorkerStatusSnapshot(statusPath: string): WorkerStatusSnapsh
     if (typeof parsed.taskId !== 'string' || typeof parsed.phase !== 'string') {
       return null
     }
+    if (typeof parsed.status !== 'string' || typeof parsed.updatedAt !== 'string') {
+      return null
+    }
     // Coerce known numeric fields to prevent type confusion from malformed snapshots
     if (parsed.tokensUsed !== undefined && typeof parsed.tokensUsed !== 'number') {
       parsed.tokensUsed = null
