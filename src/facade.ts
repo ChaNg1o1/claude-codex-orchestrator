@@ -12,15 +12,17 @@ import {
   readAgentLifecycleEvents,
 } from './agent-facade.js'
 import { ApprovalBroker, type ApprovalRequest, type ApprovalResolution } from './approval-broker.js'
-import { resolveTaskArtifacts, resolveTaskClosePath } from './paths.js'
+import { resolveStateDbPath, resolveTaskArtifacts, resolveTaskClosePath } from './paths.js'
 import { loadRoleRoutingConfig, resolveRoleExecutor } from './role-routing.js'
 import { CodexOrchestratorService, type DispatchTaskInput, type PublishedSharedContext } from './service.js'
+import { TaskStore } from './store.js'
 import {
   appendTeamMailboxEvent,
   buildTeamMailboxDigest,
   loadTeamRuntimeSnapshot,
   TEAM_LEAD_NAME,
   recordManagedTeammateRoute,
+  recordTeamTaskCompletion,
   readTeamMailboxEvents,
 } from './team-runtime.js'
 import type {
@@ -713,6 +715,99 @@ export class AgentFacade {
     const projectRoot = this.resolveAgentProjectRoot(input)
     const resolved = this.approvalBroker.resolve(projectRoot, input.approvalId, input.resolution)
     return { data: resolved }
+  }
+
+  // -- Routed-task lifecycle ---------------------------------------------------
+
+  claimRoutedTask(input: {
+    cwd?: string | undefined
+    projectRoot?: string | undefined
+    taskId: string
+  }): { data: TaskRecord } {
+    const projectRoot = this.resolveAgentProjectRoot(input)
+    const task = this.service.getTask(projectRoot, input.taskId)
+    if (!task) throw new Error(`Unknown task ${input.taskId}`)
+    if (task.status !== 'queued' && task.status !== 'launching') {
+      throw new Error(`Cannot claim task in status ${task.status}`)
+    }
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    try {
+      if (task.status === 'queued') store.transitionTask(input.taskId, 'launching')
+      store.transitionTask(input.taskId, 'running')
+      return { data: store.getTask(input.taskId)! }
+    } finally {
+      store.close()
+    }
+  }
+
+  completeRoutedTask(input: {
+    cwd?: string | undefined
+    projectRoot?: string | undefined
+    taskId: string
+    summary: string
+  }): { data: TaskRecord } {
+    const projectRoot = this.resolveAgentProjectRoot(input)
+    const task = this.service.getTask(projectRoot, input.taskId)
+    if (!task) throw new Error(`Unknown task ${input.taskId}`)
+
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    try {
+      const finalized = store.finalizeTask(input.taskId, {
+        status: 'succeeded',
+        resultSummary: input.summary,
+      })
+      const artifacts = resolveTaskArtifacts(projectRoot, input.taskId)
+      const metadata = readAgentFacadeMetadata(artifacts.requestPath)
+      if (metadata && metadata.teamName) {
+        recordTeamTaskCompletion({
+          projectRoot,
+          metadata,
+          task: finalized,
+          handoff: null,
+          summary: input.summary,
+          status: 'succeeded',
+        })
+      }
+      return { data: finalized }
+    } finally {
+      store.close()
+    }
+  }
+
+  failRoutedTask(input: {
+    cwd?: string | undefined
+    projectRoot?: string | undefined
+    taskId: string
+    summary: string
+    errorCode?: string
+  }): { data: TaskRecord } {
+    const projectRoot = this.resolveAgentProjectRoot(input)
+    const task = this.service.getTask(projectRoot, input.taskId)
+    if (!task) throw new Error(`Unknown task ${input.taskId}`)
+
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    try {
+      const finalized = store.finalizeTask(input.taskId, {
+        status: 'failed',
+        resultSummary: input.summary,
+        errorCode: input.errorCode ?? 'routed_task_failed',
+      })
+      const artifacts = resolveTaskArtifacts(projectRoot, input.taskId)
+      const metadata = readAgentFacadeMetadata(artifacts.requestPath)
+      if (metadata && metadata.teamName) {
+        recordTeamTaskCompletion({
+          projectRoot,
+          metadata,
+          task: finalized,
+          handoff: null,
+          summary: input.summary,
+          status: 'failed',
+        })
+      }
+      return { data: finalized }
+    } finally {
+      store.close()
+    }
   }
 
   // -- CLI wrapper methods for positional-arg service pass-throughs -----------

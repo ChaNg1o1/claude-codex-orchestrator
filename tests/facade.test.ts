@@ -6,7 +6,8 @@ import path from 'node:path'
 
 import { createAgentFacadeMetadata } from '../src/agent-facade.js'
 import { AgentFacade, type ServiceLike } from '../src/facade.js'
-import { resolveTaskArtifacts } from '../src/paths.js'
+import { resolveStateDbPath, resolveTaskArtifacts } from '../src/paths.js'
+import { TaskStore } from '../src/store.js'
 import { recordTeamMemberLaunch, recordTeamTaskCompletion } from '../src/team-runtime.js'
 
 function mockService(overrides: Partial<ServiceLike> = {}): ServiceLike {
@@ -18,6 +19,7 @@ function mockService(overrides: Partial<ServiceLike> = {}): ServiceLike {
     publishSharedContext: async () => { throw new Error('not used') },
     getSharedContext: async () => ({ state: null, content: null, manifestPath: null, manifest: null }),
     cancelTask: async () => { throw new Error('not used') },
+    killWorkerPane: async () => { throw new Error('not used') },
     listTmuxTargets: () => [],
     reconcileTask: async () => { throw new Error('not used') },
     ...overrides,
@@ -1011,6 +1013,130 @@ test('facade status includes worker_* fields for running tasks with status.json'
     assert.equal(status.data.worker_tool_uses, 12)
     assert.equal(status.data.worker_last_activity, 'write started: cli.ts')
     assert.deepEqual(status.data.worker_recent_activity, ['read completed: facade.ts', 'write started: cli.ts'])
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Routed-task lifecycle
+// ---------------------------------------------------------------------------
+
+test('facade routed-task lifecycle: claim, complete, and fail', () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-routed-lifecycle-'))
+
+  try {
+    // Create a task directly in the store
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    store.createTask({
+      taskId: 'task-routed-1',
+      title: 'Claude review',
+      instructions: 'Review the patch.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: projectRoot,
+      blackboardVersion: 0,
+      acpxSessionName: 'task-routed-1',
+    })
+    store.close()
+
+    const facade = new AgentFacade(mockService({
+      getTask: (pr, taskId) => {
+        const s = new TaskStore(resolveStateDbPath(pr))
+        try { return s.getTask(taskId) } finally { s.close() }
+      },
+    }))
+
+    // Claim the task
+    const claimed = facade.claimRoutedTask({
+      projectRoot,
+      taskId: 'task-routed-1',
+    })
+    assert.equal(claimed.data.status, 'running')
+
+    // Complete the task
+    const completed = facade.completeRoutedTask({
+      projectRoot,
+      taskId: 'task-routed-1',
+      summary: 'Review passed, no issues found.',
+    })
+    assert.equal(completed.data.status, 'succeeded')
+    assert.equal(completed.data.resultSummary, 'Review passed, no issues found.')
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('facade routed-task lifecycle: fail a running task', () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-routed-fail-'))
+
+  try {
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    store.createTask({
+      taskId: 'task-routed-2',
+      title: 'Claude implement',
+      instructions: 'Implement the fix.',
+      taskType: 'write',
+      workspaceMode: 'isolated',
+      workspacePath: projectRoot,
+      blackboardVersion: 0,
+      acpxSessionName: 'task-routed-2',
+    })
+    store.transitionTask('task-routed-2', 'launching')
+    store.transitionTask('task-routed-2', 'running')
+    store.close()
+
+    const facade = new AgentFacade(mockService({
+      getTask: (pr, taskId) => {
+        const s = new TaskStore(resolveStateDbPath(pr))
+        try { return s.getTask(taskId) } finally { s.close() }
+      },
+    }))
+
+    const failed = facade.failRoutedTask({
+      projectRoot,
+      taskId: 'task-routed-2',
+      summary: 'Build failed with type errors.',
+      errorCode: 'build_error',
+    })
+    assert.equal(failed.data.status, 'failed')
+    assert.equal(failed.data.resultSummary, 'Build failed with type errors.')
+    assert.equal(failed.data.errorCode, 'build_error')
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})
+
+test('facade claimRoutedTask rejects already-running task', () => {
+  const projectRoot = mkdtempSync(path.join(tmpdir(), 'cco-routed-dup-'))
+
+  try {
+    const store = new TaskStore(resolveStateDbPath(projectRoot))
+    store.createTask({
+      taskId: 'task-routed-3',
+      title: 'Already running',
+      instructions: 'Test.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: projectRoot,
+      blackboardVersion: 0,
+      acpxSessionName: 'task-routed-3',
+    })
+    store.transitionTask('task-routed-3', 'launching')
+    store.transitionTask('task-routed-3', 'running')
+    store.close()
+
+    const facade = new AgentFacade(mockService({
+      getTask: (pr, taskId) => {
+        const s = new TaskStore(resolveStateDbPath(pr))
+        try { return s.getTask(taskId) } finally { s.close() }
+      },
+    }))
+
+    assert.throws(
+      () => facade.claimRoutedTask({ projectRoot, taskId: 'task-routed-3' }),
+      /Cannot claim task in status running/,
+    )
   } finally {
     rmSync(projectRoot, { recursive: true, force: true })
   }
