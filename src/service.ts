@@ -17,6 +17,8 @@ import {
   publishBlackboardSnapshot,
 } from './blackboard.js'
 import { buildCancelAcpxCommand } from './acpx.js'
+import { TmuxAcpxBackend } from './backends/tmux-acpx.js'
+import type { RuntimeBackend } from './backends/runtime-backend.js'
 import {
   resolveBlackboardHistoryDir,
   resolveBlackboardLatestPath,
@@ -35,6 +37,7 @@ import {
   upsertRoleRoutingEntry,
 } from './role-routing.js'
 import { buildTaskHandoffArtifact, normalizeTaskResultPayload } from './result-handoff.js'
+import { RuntimeRegistry } from './runtime-registry.js'
 import {
   loadSharedContextManifest,
   publishSharedContextArtifacts,
@@ -112,6 +115,7 @@ export interface ServiceDeps {
   sleep?: (ms: number) => Promise<void>
   workerEntryPath?: string
   tmuxStrategy?: TmuxStrategy
+  runtimeRegistry?: RuntimeRegistry
 }
 
 export interface TmuxStrategy {
@@ -127,6 +131,7 @@ export class CodexOrchestratorService {
   private readonly sleep: (ms: number) => Promise<void>
   private readonly workerEntryPath: string
   private readonly tmuxStrategy: TmuxStrategy
+  readonly runtimeRegistry: RuntimeRegistry
   private workerAreaPane: string | null = null
 
   constructor(deps: ServiceDeps = {}) {
@@ -135,6 +140,18 @@ export class CodexOrchestratorService {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.workerEntryPath = deps.workerEntryPath ?? resolveDefaultWorkerEntryPath(import.meta.url)
     this.tmuxStrategy = deps.tmuxStrategy ?? resolveDefaultTmuxStrategy()
+
+    if (deps.runtimeRegistry) {
+      this.runtimeRegistry = deps.runtimeRegistry
+    } else {
+      this.runtimeRegistry = new RuntimeRegistry()
+      this.runtimeRegistry.register(
+        new TmuxAcpxBackend({
+          shellRunner: this.shellRunner,
+          tmuxStrategy: this.tmuxStrategy,
+        })
+      )
+    }
   }
 
   async publishSharedContext(

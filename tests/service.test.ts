@@ -802,3 +802,69 @@ test('service readTaskHandoff returns null for corrupted handoff JSON', async ()
     rmSync(projectRoot, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// Runtime backend abstraction
+// ---------------------------------------------------------------------------
+
+test('service exposes a runtime registry with tmux_acpx as the default backend', () => {
+  const { shellRunner } = createFakeShell()
+  const service = new CodexOrchestratorService({
+    shellRunner,
+    idGenerator: () => 'unused',
+    sleep: async () => {},
+    workerEntryPath,
+    tmuxStrategy: { mode: 'window' },
+  })
+
+  assert.ok(service.runtimeRegistry, 'service should expose a runtimeRegistry')
+  assert.equal(service.runtimeRegistry.getDefaultKind(), 'tmux_acpx')
+  assert.equal(service.runtimeRegistry.getDefault().kind, 'tmux_acpx')
+  assert.ok(service.runtimeRegistry.has('tmux_acpx'))
+  assert.ok(!service.runtimeRegistry.has('codex_app_server'))
+})
+
+test('service accepts a custom runtime registry via deps', async () => {
+  const projectRoot = createCommittedGitRepo()
+  const { shellRunner } = createFakeShell()
+  const launchCalls: string[] = []
+
+  try {
+    // Create a spy backend that delegates to the real TmuxAcpxBackend
+    const { TmuxAcpxBackend } = await import('../src/backends/tmux-acpx.js')
+    const realBackend = new TmuxAcpxBackend({
+      shellRunner,
+      tmuxStrategy: { mode: 'window' },
+    })
+
+    const spyBackend = {
+      kind: 'tmux_acpx' as const,
+      async launch(input: any) {
+        launchCalls.push(input.taskId)
+        return realBackend.launch(input)
+      },
+      reconcile: realBackend.reconcile.bind(realBackend),
+      readRuntimeState: realBackend.readRuntimeState.bind(realBackend),
+      interrupt: realBackend.interrupt.bind(realBackend),
+      dispose: realBackend.dispose.bind(realBackend),
+    }
+
+    const { RuntimeRegistry } = await import('../src/runtime-registry.js')
+    const registry = new RuntimeRegistry()
+    registry.register(spyBackend)
+
+    const service = new CodexOrchestratorService({
+      shellRunner,
+      idGenerator: () => 'task-registry-1',
+      sleep: async () => {},
+      workerEntryPath,
+      tmuxStrategy: { mode: 'window' },
+      runtimeRegistry: registry,
+    })
+
+    assert.equal(service.runtimeRegistry, registry)
+    assert.equal(service.runtimeRegistry.getDefault().kind, 'tmux_acpx')
+  } finally {
+    rmSync(projectRoot, { recursive: true, force: true })
+  }
+})

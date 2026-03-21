@@ -4,6 +4,8 @@ export type WorkspaceMode = 'shared' | 'isolated'
 
 export type ExecutorKind = 'claude' | 'codex' | 'human'
 
+export type RuntimeKind = 'tmux_acpx' | 'codex_app_server'
+
 export type AgentSourceKind = 'direct' | 'subagent' | 'team_member' | 'job_worker'
 
 export type ContextBudgetPolicy = 'minimal' | 'balanced' | 'expanded'
