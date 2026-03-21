@@ -461,7 +461,9 @@ export interface TeamMailboxEvent {
   teamName: string
   type: TeamMailboxEventType
   from: string
+  fromAgentId: string | null
   to: string | null
+  toAgentId: string | null
   roleKey: CanonicalRoleKey | null
   executor: ExecutorKind | null
   taskId: string | null
