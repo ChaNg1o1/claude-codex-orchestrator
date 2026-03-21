@@ -216,6 +216,8 @@ export interface SharedContextManifest {
   references: SharedContextReferenceManifest[]
 }
 
+export type ApprovalState = 'none' | 'awaiting_approval' | 'approved' | 'denied'
+
 export interface TaskRecord {
   taskId: string
   title: string
@@ -230,6 +232,12 @@ export interface TaskRecord {
   tmuxWindow: string | null
   tmuxPane: string | null
   workerPid: number | null
+  executorKind: ExecutorKind | null
+  runtimeKind: RuntimeKind | null
+  backendThreadId: string | null
+  backendTurnId: string | null
+  approvalState: ApprovalState
+  lastEventCursor: string | null
   resultSummary: string | null
   resultPayloadPath: string | null
   errorCode: string | null

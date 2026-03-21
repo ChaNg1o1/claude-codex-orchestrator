@@ -305,3 +305,94 @@ test('cancel_requested transition is allowed from launching status', () => {
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+// ---------------------------------------------------------------------------
+// Backend-aware runtime state fields
+// ---------------------------------------------------------------------------
+
+test('task store persists and reads backend-aware runtime state fields', () => {
+  const { directory, store } = createTempStore()
+
+  try {
+    const created = store.createTask({
+      taskId: 'task-runtime-1',
+      title: 'Backend-aware task',
+      instructions: 'Test runtime state persistence.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: '/tmp/demo',
+      blackboardVersion: 0,
+      acpxSessionName: 'task-runtime-1',
+    })
+
+    // New fields should default to null / 'none'
+    assert.equal(created.executorKind, null)
+    assert.equal(created.runtimeKind, null)
+    assert.equal(created.backendThreadId, null)
+    assert.equal(created.backendTurnId, null)
+    assert.equal(created.approvalState, 'none')
+    assert.equal(created.lastEventCursor, null)
+
+    // Update runtime state
+    const updated = store.updateRuntimeState('task-runtime-1', {
+      executorKind: 'codex',
+      runtimeKind: 'codex_app_server',
+      backendThreadId: 'thread-abc-123',
+      backendTurnId: 'turn-001',
+      approvalState: 'awaiting_approval',
+      lastEventCursor: 'cursor-42',
+    })
+
+    assert.equal(updated.executorKind, 'codex')
+    assert.equal(updated.runtimeKind, 'codex_app_server')
+    assert.equal(updated.backendThreadId, 'thread-abc-123')
+    assert.equal(updated.backendTurnId, 'turn-001')
+    assert.equal(updated.approvalState, 'awaiting_approval')
+    assert.equal(updated.lastEventCursor, 'cursor-42')
+
+    // Re-read to verify persistence
+    const reread = store.getTask('task-runtime-1')
+    assert.equal(reread?.runtimeKind, 'codex_app_server')
+    assert.equal(reread?.backendThreadId, 'thread-abc-123')
+    assert.equal(reread?.approvalState, 'awaiting_approval')
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('task store updateRuntimeState preserves unspecified fields', () => {
+  const { directory, store } = createTempStore()
+
+  try {
+    store.createTask({
+      taskId: 'task-partial-1',
+      title: 'Partial update',
+      instructions: 'Test partial runtime state updates.',
+      taskType: 'read',
+      workspaceMode: 'shared',
+      workspacePath: '/tmp/demo',
+      blackboardVersion: 0,
+      acpxSessionName: 'task-partial-1',
+    })
+
+    store.updateRuntimeState('task-partial-1', {
+      executorKind: 'codex',
+      runtimeKind: 'tmux_acpx',
+      backendThreadId: 'thread-999',
+    })
+
+    // Partial update: only change approvalState
+    const updated = store.updateRuntimeState('task-partial-1', {
+      approvalState: 'approved',
+    })
+
+    assert.equal(updated.executorKind, 'codex')
+    assert.equal(updated.runtimeKind, 'tmux_acpx')
+    assert.equal(updated.backendThreadId, 'thread-999')
+    assert.equal(updated.approvalState, 'approved')
+  } finally {
+    store.close()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

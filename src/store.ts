@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-import type { BlackboardState, CreateTaskInput, FinalizeTaskInput, TaskRecord, TaskStatus } from './types.js'
+import type { ApprovalState, BlackboardState, CreateTaskInput, FinalizeTaskInput, TaskRecord, TaskStatus } from './types.js'
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>(['succeeded', 'failed', 'cancelled'])
 
@@ -27,6 +27,12 @@ interface TaskRow {
   tmux_window: string | null
   tmux_pane: string | null
   worker_pid: number | null
+  executor_kind: string | null
+  runtime_kind: string | null
+  backend_thread_id: string | null
+  backend_turn_id: string | null
+  approval_state: string | null
+  last_event_cursor: string | null
   result_summary: string | null
   result_payload_path: string | null
   error_code: string | null
@@ -166,6 +172,43 @@ export class TaskStore {
         'resultPayloadPath' in patch ? patch.resultPayloadPath : current.resultPayloadPath,
         'errorCode' in patch ? patch.errorCode : current.errorCode,
         'errorMessage' in patch ? patch.errorMessage : current.errorMessage,
+        now,
+        taskId
+      )
+    })
+
+    return this.getTaskOrThrow(taskId)
+  }
+
+  updateRuntimeState(taskId: string, patch: {
+    executorKind?: TaskRecord['executorKind']
+    runtimeKind?: TaskRecord['runtimeKind']
+    backendThreadId?: string | null
+    backendTurnId?: string | null
+    approvalState?: ApprovalState
+    lastEventCursor?: string | null
+  }): TaskRecord {
+    this.withTransaction(() => {
+      const current = this.getTaskOrThrow(taskId)
+      const now = nowIso()
+
+      this.db.prepare(`
+        update tasks
+        set executor_kind = ?,
+            runtime_kind = ?,
+            backend_thread_id = ?,
+            backend_turn_id = ?,
+            approval_state = ?,
+            last_event_cursor = ?,
+            updated_at = ?
+        where task_id = ?
+      `).run(
+        'executorKind' in patch ? patch.executorKind : current.executorKind,
+        'runtimeKind' in patch ? patch.runtimeKind : current.runtimeKind,
+        'backendThreadId' in patch ? patch.backendThreadId : current.backendThreadId,
+        'backendTurnId' in patch ? patch.backendTurnId : current.backendTurnId,
+        'approvalState' in patch ? patch.approvalState : current.approvalState,
+        'lastEventCursor' in patch ? patch.lastEventCursor : current.lastEventCursor,
         now,
         taskId
       )
@@ -346,6 +389,12 @@ export class TaskStore {
 
     this.ensureColumn('blackboard_state', 'next_version', 'integer not null default 1')
     this.ensureColumn('tasks', 'worker_pid', 'integer')
+    this.ensureColumn('tasks', 'executor_kind', 'text')
+    this.ensureColumn('tasks', 'runtime_kind', 'text')
+    this.ensureColumn('tasks', 'backend_thread_id', 'text')
+    this.ensureColumn('tasks', 'backend_turn_id', 'text')
+    this.ensureColumn('tasks', 'approval_state', "text default 'none'")
+    this.ensureColumn('tasks', 'last_event_cursor', 'text')
 
     const now = nowIso()
     this.db.prepare(`
@@ -498,6 +547,12 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     tmuxWindow: row.tmux_window,
     tmuxPane: row.tmux_pane,
     workerPid: row.worker_pid,
+    executorKind: (row.executor_kind as TaskRecord['executorKind']) ?? null,
+    runtimeKind: (row.runtime_kind as TaskRecord['runtimeKind']) ?? null,
+    backendThreadId: row.backend_thread_id,
+    backendTurnId: row.backend_turn_id,
+    approvalState: (row.approval_state as ApprovalState) ?? 'none',
+    lastEventCursor: row.last_event_cursor,
     resultSummary: row.result_summary,
     resultPayloadPath: row.result_payload_path,
     errorCode: row.error_code,
